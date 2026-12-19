@@ -1,0 +1,27 @@
+# Gateware build and simulation environment for the CaribouLite iCE40 design:
+# yosys + nextpnr-ice40 + icestorm (icepack, icetime) + iverilog + verilator,
+# all from Debian trixie. Native on arm64 hosts.
+#
+# The toolchain versions are pinned: the CI rebuilds top_dual.bin and checks
+# it byte for byte against the committed image, and a different yosys or
+# nextpnr generally places and routes differently. If Debian drops one of
+# these versions from the archive the build fails here (on purpose); then
+# update the pins, rebuild top_dual.bin (firmware/Makefile, dual target) and
+# commit the new image together with the new pins.
+FROM debian:trixie
+ENV DEBIAN_FRONTEND=noninteractive
+ARG YOSYS_VERSION=0.52-2
+ARG NEXTPNR_VERSION=0.7-1+b3
+ARG ICESTORM_VERSION=0~20250207git7fbf8c0+dfsg1-1
+ARG IVERILOG_VERSION=12.0-2+b2
+ARG VERILATOR_VERSION=5.032-1+b2
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      "yosys=${YOSYS_VERSION}" \
+      "nextpnr-ice40=${NEXTPNR_VERSION}" \
+      "fpga-icestorm=${ICESTORM_VERSION}" "fpga-icestorm-chipdb=${ICESTORM_VERSION}" \
+      "iverilog=${IVERILOG_VERSION}" "verilator=${VERILATOR_VERSION}" \
+      make gcc libc6-dev python3 \
+ && dpkg-query -W yosys nextpnr-ice40 fpga-icestorm iverilog verilator \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src

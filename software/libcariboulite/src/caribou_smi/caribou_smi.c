@@ -781,3 +781,25 @@ int caribou_smi_flush_fifo(caribou_smi_st* dev)
     }
     return 0;
 }
+//=========================================================================
+int caribou_smi_get_driver_version(caribou_smi_st* dev, struct smi_stream_version* ver)
+{
+    if (!dev || !dev->initialized || !ver) return -1;
+    memset(ver, 0, sizeof(*ver));
+    return ioctl(dev->filedesc, SMI_STREAM_IOC_GET_VERSION, ver) == 0 ? 0 : -1;
+}
+
+//=========================================================================
+int caribou_smi_get_rx_fifo_info(caribou_smi_st* dev, struct smi_stream_rx_fifo_info* info)
+{
+    if (!dev || !dev->initialized || !info) return -1;
+    memset(info, 0, sizeof(*info));
+    return ioctl(dev->filedesc, SMI_STREAM_IOC_GET_RX_FIFO_LEN, info) == 0 ? 0 : -1;
+}
+
+//=========================================================================
+int caribou_smi_read_raw(caribou_smi_st* dev, uint8_t* buffer, size_t len, uint32_t timeout_ms)
+{
+    if (!dev || !dev->initialized || !buffer) return -1;
+    return caribou_smi_timeout_read(dev, buffer, len, timeout_ms);
+}

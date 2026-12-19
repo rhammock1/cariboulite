@@ -33,6 +33,11 @@
 #define IOC_SMI_CTRL_FIFO_STATUS    1
 #define IOC_SMI_CHANNEL_SELECT      2
 #define IOC_SMI_CTRL_DIR_SELECT     3
+#define IOC_SMI_CTRL_DUAL           4   // dual gateware only
+#define IOC_SMI_CTRL_OVF_09_LO      5
+#define IOC_SMI_CTRL_OVF_09_HI      6
+#define IOC_SMI_CTRL_OVF_24_LO      7
+#define IOC_SMI_CTRL_OVF_24_HI      8
 
 //--------------------------------------------------------------
 // Internal Data-Types
@@ -743,4 +748,72 @@ int caribou_fpga_set_smi_ctrl_data_direction (caribou_fpga_st* dev, uint8_t dir)
         .ioc = IOC_SMI_CTRL_DIR_SELECT
     };
     return caribou_fpga_spi_transfer (dev, (uint8_t*)(&oc), (uint8_t*)&dir);
+}
+
+//--------------------------------------------------------------
+int caribou_fpga_set_smi_dual (caribou_fpga_st* dev, bool enable)
+{
+    uint8_t val = enable ? 1 : 0;
+    CARIBOU_FPGA_CHECK_DEV(dev,"caribou_fpga_set_smi_dual");
+    caribou_fpga_opcode_st oc =
+    {
+        .rw  = caribou_fpga_rw_write,
+        .mid = caribou_fpga_mid_smi_ctrl,
+        .ioc = IOC_SMI_CTRL_DUAL
+    };
+    return caribou_fpga_spi_transfer (dev, (uint8_t*)(&oc), &val);
+}
+
+//--------------------------------------------------------------
+int caribou_fpga_get_smi_dual (caribou_fpga_st* dev, bool *enable)
+{
+    uint8_t val = 0;
+    CARIBOU_FPGA_CHECK_DEV(dev,"caribou_fpga_get_smi_dual");
+    caribou_fpga_opcode_st oc =
+    {
+        .rw  = caribou_fpga_rw_read,
+        .mid = caribou_fpga_mid_smi_ctrl,
+        .ioc = IOC_SMI_CTRL_DUAL
+    };
+    int ret = caribou_fpga_spi_transfer (dev, (uint8_t*)(&oc), &val);
+    if (enable) *enable = (val & 1) != 0;
+    return ret;
+}
+
+//--------------------------------------------------------------
+static int caribou_fpga_read_smi_reg (caribou_fpga_st* dev, uint8_t ioc, uint8_t *val)
+{
+    caribou_fpga_opcode_st oc =
+    {
+        .rw  = caribou_fpga_rw_read,
+        .mid = caribou_fpga_mid_smi_ctrl,
+        .ioc = ioc
+    };
+    *val = 0;
+    return caribou_fpga_spi_transfer (dev, (uint8_t*)(&oc), val);
+}
+
+//--------------------------------------------------------------
+// the counters are not latched: read hi, lo, hi and retry if hi moved
+static int caribou_fpga_read_ovf (caribou_fpga_st* dev, uint8_t ioc_lo, uint8_t ioc_hi, uint16_t *out)
+{
+    uint8_t hi1 = 0, lo = 0, hi2 = 0;
+    for (int tries = 0; tries < 4; tries++)
+    {
+        if (caribou_fpga_read_smi_reg(dev, ioc_hi, &hi1) < 0) return -1;
+        if (caribou_fpga_read_smi_reg(dev, ioc_lo, &lo) < 0) return -1;
+        if (caribou_fpga_read_smi_reg(dev, ioc_hi, &hi2) < 0) return -1;
+        if (hi1 == hi2) break;
+    }
+    *out = ((uint16_t)hi2 << 8) | lo;
+    return 0;
+}
+
+//--------------------------------------------------------------
+int caribou_fpga_get_smi_ovf_counters (caribou_fpga_st* dev, uint16_t *ovf_09, uint16_t *ovf_24)
+{
+    CARIBOU_FPGA_CHECK_DEV(dev,"caribou_fpga_get_smi_ovf_counters");
+    if (ovf_09 && caribou_fpga_read_ovf(dev, IOC_SMI_CTRL_OVF_09_LO, IOC_SMI_CTRL_OVF_09_HI, ovf_09) < 0) return -1;
+    if (ovf_24 && caribou_fpga_read_ovf(dev, IOC_SMI_CTRL_OVF_24_LO, IOC_SMI_CTRL_OVF_24_HI, ovf_24) < 0) return -1;
+    return 0;
 }

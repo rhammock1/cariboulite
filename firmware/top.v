@@ -5,6 +5,9 @@
 `include "lvds_rx.v"
 `include "lvds_tx.v"
 `include "complex_fifo.v"
+`ifdef DUAL_RX
+`include "rx_dual_mux.v"
+`endif
 
 module top (
     input i_glob_clock,
@@ -359,12 +362,13 @@ module top (
   wire w_rx_24_fifo_write_clk;
   wire w_rx_24_fifo_push;
   wire [31:0] w_rx_24_fifo_data;
+  wire w_lvds_rx_fifo_full;   // FIFO-full input of the lvds_rx instances
 
   lvds_rx lvds_rx_09_inst (
       .i_rst_b  (i_rst_b),
       .i_ddr_clk(lvds_clock_buf),
       .i_ddr_data({w_lvds_rx_09_d0, w_lvds_rx_09_d1}),
-      .i_fifo_full(w_rx_fifo_full),
+      .i_fifo_full(w_lvds_rx_fifo_full),
       .o_fifo_write_clk(w_rx_09_fifo_write_clk),
       .o_fifo_push(w_rx_09_fifo_push),
 
@@ -379,7 +383,7 @@ module top (
 
       .i_ddr_data({!w_lvds_rx_24_d0, !w_lvds_rx_24_d1}),
 
-      .i_fifo_full(w_rx_fifo_full),
+      .i_fifo_full(w_lvds_rx_fifo_full),
       .o_fifo_write_clk(w_rx_24_fifo_write_clk),
       .o_fifo_push(w_rx_24_fifo_push),
 
@@ -389,8 +393,48 @@ module top (
   );
 
   wire w_rx_fifo_write_clk = lvds_clock_buf; //(channel == 1'b0) ? w_rx_09_fifo_write_clk : w_rx_24_fifo_write_clk;
+`ifdef DUAL_RX
+  //-------------------------------------------------------------------------
+  // DUAL RX: tagged interleaving of both channels into the one RX FIFO
+  // (firmware/docs/dual-rx.md). With the SPI dual bit clear this is the stock
+  // channel mux, bit for bit.
+  //-------------------------------------------------------------------------
+  wire w_dual_sys;                 // smi_ctrl register (system clock domain)
+  reg  [1:0] r_dual_sync;          // synchroniser into the LVDS clock domain
+  wire w_dual_lvds = r_dual_sync[1];
+  wire w_rx_fifo_push;
+  wire [31:0] w_rx_fifo_data;
+  wire w_ovf_09_toggle;
+  wire w_ovf_24_toggle;
+
+  always @(posedge lvds_clock_buf or negedge i_rst_b) begin
+    if (i_rst_b == 1'b0) r_dual_sync <= 2'b00;
+    else r_dual_sync <= {r_dual_sync[0], w_dual_sys};
+  end
+
+  // in dual mode the FIFO-full gating moves into rx_dual_mux (it counts drops)
+  assign w_lvds_rx_fifo_full = w_rx_fifo_full & ~w_dual_lvds;
+
+  rx_dual_mux rx_dual_mux_inst (
+      .i_clk(lvds_clock_buf),
+      .i_rst_b(i_rst_b),
+      .i_dual(w_dual_lvds),
+      .i_channel(channel),
+      .i_push_09(w_rx_09_fifo_push),
+      .i_data_09(w_rx_09_fifo_data),
+      .i_push_24(w_rx_24_fifo_push),
+      .i_data_24(w_rx_24_fifo_data),
+      .i_fifo_full(w_rx_fifo_full),
+      .o_fifo_push(w_rx_fifo_push),
+      .o_fifo_data(w_rx_fifo_data),
+      .o_ovf_09_toggle(w_ovf_09_toggle),
+      .o_ovf_24_toggle(w_ovf_24_toggle)
+  );
+`else
+  assign w_lvds_rx_fifo_full = w_rx_fifo_full;
   wire w_rx_fifo_push = (channel == 1'b0) ? w_rx_09_fifo_push : w_rx_24_fifo_push;
   wire [31:0] w_rx_fifo_data = (channel == 1'b0) ? w_rx_09_fifo_data : w_rx_24_fifo_data;
+`endif
   wire w_rx_fifo_pull;
   wire [31:0] w_rx_fifo_pulled_data;
   wire w_rx_fifo_full;
@@ -509,6 +553,11 @@ module top (
       .o_smi_read_req(w_smi_read_req),
       .o_smi_write_req(w_smi_write_req),
       .o_channel(channel),
+`ifdef DUAL_RX
+      .o_dual(w_dual_sys),
+      .i_ovf_09_toggle(w_ovf_09_toggle),
+      .i_ovf_24_toggle(w_ovf_24_toggle),
+`endif
       .o_dir (w_smi_data_direction),
       .o_cond_tx(),
       .o_state(w_smi_tx_state)

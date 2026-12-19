@@ -110,6 +110,8 @@ struct bcm2835_smi_dev_instance
     wait_queue_head_t poll_event;
     uint32_t current_read_chunk;
     uint32_t counter_missed;
+    dma_cookie_t rx_cookie;
+    bool rx_cookie_valid;
     bool readable;
     bool writeable;
     bool transfer_thread_running;
@@ -190,7 +192,7 @@ void print_smil_registers_ext(const char* b)
 static unsigned int calc_address_from_state(smi_stream_state_en state)
 {
     unsigned int return_val = (smi_stream_dir_device_to_smi<<addr_dir_offset) | (smi_stream_channel_0<<addr_ch_offset);
-    if (state == smi_stream_rx_channel_0)
+    if (state == smi_stream_rx_channel_0 || state == smi_stream_rx_both)
     {
         return_val = (smi_stream_dir_device_to_smi<<addr_dir_offset) | (smi_stream_channel_0<<addr_ch_offset);
     }
@@ -221,9 +223,11 @@ static inline int smi_is_active(struct bcm2835_smi_instance *inst)
 static int set_state(smi_stream_state_en new_state)
 {
     int ret = -1;
-    unsigned int new_address = calc_address_from_state(new_state);
+    unsigned int new_address;
     
     if (inst == NULL) return 0;
+    if ((unsigned int)new_state >= smi_stream_state_max) return -EINVAL;
+    new_address = calc_address_from_state(new_state);
     dev_info(inst->dev, "Set STREAMING_STATUS = %d, cur_addr = %d", new_state, new_address);
     
     // Lock order (all in process context):
@@ -579,6 +583,71 @@ static long smi_stream_ioctl(struct file *file, unsigned int cmd, unsigned long 
         break;
     }
     //-------------------------------
+    case SMI_STREAM_IOC_GET_VERSION:
+    {
+        struct smi_stream_version v = {
+            .version = SMI_STREAM_DRIVER_VERSION,
+            .features = SMI_STREAM_DRIVER_FEAT_RX_BOTH | SMI_STREAM_DRIVER_FEAT_RX_FIFO_LEN |
+                        SMI_STREAM_DRIVER_FEAT_RX_DMA_PENDING,
+        };
+        if (copy_to_user((void *)arg, &v, sizeof(v)))
+        {
+            ret = -EFAULT;
+        }
+        break;
+    }
+    //-------------------------------
+    case SMI_STREAM_IOC_GET_RX_FIFO_LEN:
+    {
+        struct smi_stream_rx_fifo_info info;
+        uint32_t chunk_idx;
+        memset(&info, 0, sizeof(info));
+
+        // read_lock: no read() is copying out of the kfifo while we sample
+        // it, so user space can account for its own in-flight read exactly.
+        if (mutex_lock_interruptible(&inst->read_lock))
+        {
+            return -EINTR;
+        }
+        // Order matters for dma_pending to be an upper bound: the callback
+        // count first (a chunk copied after this point is still counted as
+        // pending), then the kfifo length, then the DMA position.
+        chunk_idx = READ_ONCE(inst->current_read_chunk);
+        smp_rmb();
+        info.read_chunk = chunk_idx;
+        info.kfifo_len = kfifo_len(&inst->rx_fifo);
+        smp_rmb();
+        info.kfifo_size = kfifo_size(&inst->rx_fifo);
+        info.dma_chunk = DMA_BOUNCE_BUFFER_SIZE / 4;
+        info.dma_periods = 4;
+        info.missed_chunks = inst->counter_missed;
+        info.state = inst->state;
+        if (inst->rx_cookie_valid && inst->state != smi_stream_idle && inst->state != smi_stream_tx_channel)
+        {
+            struct dma_tx_state txstate;
+            enum dma_status st = dmaengine_tx_status(inst->smi_inst->dma_chan, inst->rx_cookie, &txstate);
+            if ((st == DMA_IN_PROGRESS || st == DMA_PAUSED) && txstate.residue <= DMA_BOUNCE_BUFFER_SIZE)
+            {
+                // residue: bytes from the DMA write position to the end of
+                // the cyclic buffer; the callback copies period
+                // (current_read_chunk % 4) next
+                uint32_t pos = (uint32_t)(DMA_BOUNCE_BUFFER_SIZE - txstate.residue);
+                uint32_t consumed = (chunk_idx % 4) * (DMA_BOUNCE_BUFFER_SIZE / 4);
+                info.dma_residue = txstate.residue;
+                info.dma_residue_valid = 1;
+                info.dma_pending = (pos + DMA_BOUNCE_BUFFER_SIZE - consumed) % DMA_BOUNCE_BUFFER_SIZE;
+                info.dma_pending_valid = 1;
+            }
+        }
+        mutex_unlock(&inst->read_lock);
+
+        if (copy_to_user((void *)arg, &info, sizeof(info)))
+        {
+            ret = -EFAULT;
+        }
+        break;
+    }
+    //-------------------------------
     default:
         dev_err(inst->dev, "invalid ioctl cmd: %d", cmd);
         ret = -ENOTTY;
@@ -625,7 +694,10 @@ static void stream_smi_read_dma_callback(void *param)
     
     inst->readable = true;
     wake_up_interruptible(&inst->poll_event);
-    inst->current_read_chunk++;
+    // the kfifo update must be visible before the period count moves
+    // (SMI_STREAM_IOC_GET_RX_FIFO_LEN reads the count first)
+    smp_wmb();
+    WRITE_ONCE(inst->current_read_chunk, inst->current_read_chunk + 1);
 }
 
 /***************************************************************************/
@@ -711,7 +783,8 @@ static struct dma_async_tx_descriptor *stream_smi_dma_init_cyclic(  struct bcm28
     desc->callback = callback;
     desc->callback_param = param;
 
-    if (dmaengine_submit(desc) < 0)
+    desc->cookie = dmaengine_submit(desc);
+    if (dma_submit_error(desc->cookie))
     {
         return NULL;
     }
@@ -767,6 +840,11 @@ int transfer_thread_init(struct bcm2835_smi_dev_instance *inst, enum dma_transfe
     
         if(desc)
         {
+            if (dir == DMA_DEV_TO_MEM)
+            {
+                inst->rx_cookie = desc->cookie;
+                inst->rx_cookie_valid = true;
+            }
             dma_async_issue_pending(smi_inst->dma_chan);
         }
         else
@@ -787,6 +865,7 @@ void transfer_thread_stop(struct bcm2835_smi_dev_instance *inst)
     //int errors = 0;
     //dev_info(inst->dev, "Reader state became idle, terminating dma %u %u", (inst->address_changed) ,errors);
     print_smil_registers_ext("thread stop 0");
+    inst->rx_cookie_valid = false;
     spin_lock(&inst->smi_inst->transaction_lock);
     dmaengine_terminate_async(inst->smi_inst->dma_chan);
     spin_unlock(&inst->smi_inst->transaction_lock);

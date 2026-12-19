@@ -11,11 +11,19 @@
 #   EXTRA_KERNELS="6.18.50+rpt-rpi-v8 6.18.60+rpt-rpi-v8" ci/compile-check.sh
 #   OLD_KERNELS="6.1.0-rpi8-rpi-v8 6.6.74+rpt-rpi-v8" ci/compile-check.sh
 #   OLD_KERNELS="" ci/compile-check.sh        # skip the bookworm container
+#   GATEWARE=0 ci/compile-check.sh            # skip the gateware container
+#
+# A third container (ci/Dockerfile.gateware: yosys, nextpnr-ice40, icestorm,
+# iverilog, verilator) runs the dual-RX gateware testbenches and lint
+# (firmware/sim) and rebuilds top_dual.bin with timing enforced, checking it
+# against the committed image.
 #
 # Exit status is non-zero if anything fails to build.
 set -uo pipefail
 
 IMAGE="${IMAGE:-cariboulite-ci:trixie-arm64}"
+GW_IMAGE="${GW_IMAGE:-cariboulite-ci:gateware}"
+GATEWARE="${GATEWARE:-1}"
 OLD_IMAGE="${OLD_IMAGE:-cariboulite-ci:bookworm-arm64}"
 OLD_KERNELS="${OLD_KERNELS-6.1.0-rpi8-rpi-v8 6.6.74+rpt-rpi-v8}"
 MODE="${CARIBOULITE_CI_MODE:-full}"
@@ -36,12 +44,25 @@ if [ "${CARIBOULITE_CI_IN_CONTAINER:-0}" != 1 ]; then
             -v "${REPO}":/src -w /src "${OLD_IMAGE}" bash /src/ci/compile-check.sh
         old_rc=$?
     fi
+    gw_rc=0
+    if [ "${GATEWARE}" != 0 ]; then
+        set -e
+        docker build -f "${REPO}/ci/Dockerfile.gateware" -t "${GW_IMAGE}" "${REPO}/ci"
+        set +e
+        docker run --rm -e CARIBOULITE_CI_IN_CONTAINER=1 -e CARIBOULITE_CI_MODE=gateware \
+            -v "${REPO}":/src -w /src "${GW_IMAGE}" bash /src/ci/compile-check.sh
+        gw_rc=$?
+    fi
     set +e
     docker run --rm -e CARIBOULITE_CI_IN_CONTAINER=1 -v "${REPO}":/src -w /src "${IMAGE}" \
         bash /src/ci/compile-check.sh
     rc=$?
     if [ "${old_rc}" != 0 ]; then
         echo "RESULT (older kernels, bookworm container): FAIL"
+        [ "${rc}" != 0 ] || rc=1
+    fi
+    if [ "${gw_rc}" != 0 ]; then
+        echo "RESULT (gateware container): FAIL"
         [ "${rc}" != 0 ] || rc=1
     fi
     exit "${rc}"
@@ -56,6 +77,35 @@ WARN_LOG="${WORK}/warnings.txt"
 : > "${WARN_LOG}"
 
 section() { printf '\n==== %s ====\n' "$*"; }
+
+# 0. gateware container: dual-RX testbenches, lint, timing-enforced build -----
+if [ "${MODE}" = gateware ]; then
+    fw="${WORK}/firmware"
+    cp -a "${SRC}/firmware" "${fw}"
+    rm -rf "${fw}/build" "${fw}/sim/out"
+
+    section "gateware testbenches + lint (firmware/sim)"
+    if make -C "${fw}/sim" all 2>&1 | tee "${WORK}/sim.log" | tail -25 \
+       && grep -q "RESULT: PASS" "${fw}/sim/out/results.txt"; then st=OK; else st=FAIL; FAIL=1; fi
+    SUMMARY+=("$(printf '%-28s %-8s %s' "gateware testbenches" "$st" "$(head -1 "${fw}/sim/out/results.txt" 2>/dev/null)")")
+
+    section "top_dual.bin acceptance build (timing enforced)"
+    seed="$(sed -n 's/^DUAL_SEED ?= *//p' "${fw}/Makefile")"
+    if (cd "${fw}" && ./fpga-build.sh --dual --seed "${seed}" --out "${WORK}/dual"); then
+        if cmp -s "${WORK}/dual/top.bin" "${SRC}/firmware/top_dual.bin"; then st=OK; note="seed ${seed}, identical to committed top_dual.bin"
+        else st=FAIL; note="seed ${seed}, differs from committed top_dual.bin"; fi
+    else
+        st=FAIL; note="seed ${seed}, nextpnr failed (timing?)"
+    fi
+    [ "$st" = OK ] || FAIL=1
+    SUMMARY+=("$(printf '%-28s %-8s %s' "top_dual.bin build" "$st" "${note}")")
+
+    section "summary (gateware)"
+    printf '%-28s %-8s %s\n' "check" "result" "notes"
+    printf '%s\n' "${SUMMARY[@]}"
+    if [ "$FAIL" = 0 ]; then echo "RESULT (gateware): OK"; else echo "RESULT (gateware): FAIL"; fi
+    exit "$FAIL"
+fi
 
 # 1. kernel module against every rpi-v8 header set ---------------------------
 KERNELS=()
@@ -168,7 +218,7 @@ check_file cariboulite_util || tools=FAIL
 so="$(find "${lb}" -name libcariboulite.so -not -path '*/CMakeFiles/*' | head -1)"
 # (nm output is captured first: with pipefail, 'nm | grep -q' can fail on SIGPIPE)
 so_syms="$([ -n "$so" ] && nm -D --defined-only "$so" | awk '{print $NF}')"
-for sym in cariboulite_init cariboulite_radio_read_samples cariboulite_flush_pipeline; do
+for sym in cariboulite_init cariboulite_radio_read_samples cariboulite_flush_pipeline cariboulite_dual_activate cariboulite_dual_retune; do
     if grep -qx "$sym" <<< "$so_syms"; then
         echo "nm -D libcariboulite.so: ${sym} exported"
     else
@@ -187,9 +237,15 @@ fi
 SUMMARY+=("$(printf '%-28s %-8s %s' "libcariboulite + Soapy" "$([ "$status" = OK ] && [ "$libs" = OK ] && echo OK || echo FAIL)" "${uwarn} warnings")")
 SUMMARY+=("$(printf '%-28s %-8s %s' "test_app + util" "$tools" "")")
 
+# 4b. dual-RX host unit tests (demux, retune bound, sweep simulation) ----------
+section "dual-RX unit tests (software/libcariboulite/test/dual)"
+if make -C "${lsrc}/libcariboulite/test/dual" run 2>&1 | tee "${WORK}/unit.log"; then st=OK; else st=FAIL; FAIL=1; fi
+grep -q "RESULT: PASS" "${WORK}/unit.log" || { st=FAIL; FAIL=1; }
+SUMMARY+=("$(printf '%-28s %-8s %s' "dual-RX unit tests" "$st" "")")
+
 # 5. shell scripts -------------------------------------------------------------
 section "install scripts (bash -n, shellcheck: informational)"
-for s in install.sh driver/install.sh driver/dkms-install.sh ci/compile-check.sh; do
+for s in install.sh driver/install.sh driver/dkms-install.sh ci/compile-check.sh firmware/fpga-build.sh firmware/timing-report.sh firmware/sim/run-tests.sh; do
     if bash -n "${SRC}/${s}"; then sn=OK; else sn=FAIL; FAIL=1; fi
     nsc="$(cd "${SRC}" && shellcheck -f gcc "${s}" 2>/dev/null | wc -l)"
     SUMMARY+=("$(printf '%-28s %-8s %s' "bash -n ${s}" "$sn" "${nsc} shellcheck findings")")

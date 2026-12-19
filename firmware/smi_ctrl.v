@@ -28,6 +28,12 @@ module smi_ctrl
     output              o_smi_read_req,
     output              o_smi_write_req,
     output              o_channel,
+`ifdef DUAL_RX
+    // DUAL RX (firmware/docs/dual-rx.md)
+    output              o_dual,           // 1 = tagged interleaving of both RX channels
+    input               i_ovf_09_toggle,  // RX09 FIFO-full drop: toggles once per word (LVDS clock domain)
+    input               i_ovf_24_toggle,  // RX24 FIFO-full drop: toggles once per word (LVDS clock domain)
+`endif
     output              o_dir,
 
     // TX CONDITIONAL
@@ -44,12 +50,50 @@ module smi_ctrl
         ioc_fifo_status     = 5'b00001,     // read-only
         ioc_channel_select  = 5'b00010,
         ioc_dir_select      = 5'b00011;
+`ifdef DUAL_RX
+    localparam
+        ioc_dual_ctrl       = 5'b00100,     // read / write: bit 0 = dual RX on
+        ioc_ovf_09_lo       = 5'b00101,     // read-only: RX09 dropped-word count [7:0]
+        ioc_ovf_09_hi       = 5'b00110,     // read-only: RX09 dropped-word count [15:8]
+        ioc_ovf_24_lo       = 5'b00111,     // read-only: RX24 dropped-word count [7:0]
+        ioc_ovf_24_hi       = 5'b01000;     // read-only: RX24 dropped-word count [15:8]
+    // The 16-bit counters wrap and are not latched: read hi, lo, hi again and
+    // repeat if hi changed.
+`endif
 
     // ---------------------------------
     // MODULE SPECIFIC PARAMS
     // ---------------------------------
+`ifdef DUAL_RX
+    // version 2 = the dual-RX capable gateware (the library checks this)
+    localparam
+        module_version  = 8'b00000010;
+`else
     localparam
         module_version  = 8'b00000001;
+`endif
+
+`ifdef DUAL_RX
+    // overflow counters: each drop toggles a line in the LVDS clock domain
+    // (>= 16 LVDS clocks apart); two-flop synchroniser + edge detect here.
+    reg [2:0]  r_ovf_09_sync, r_ovf_24_sync;
+    reg [15:0] r_ovf_09_cnt, r_ovf_24_cnt;
+    reg        r_dual;
+    always @(posedge i_sys_clk or negedge i_rst_b) begin
+        if (i_rst_b == 1'b0) begin
+            r_ovf_09_sync <= 3'b000;
+            r_ovf_24_sync <= 3'b000;
+            r_ovf_09_cnt <= 16'h0000;
+            r_ovf_24_cnt <= 16'h0000;
+        end else begin
+            r_ovf_09_sync <= {r_ovf_09_sync[1:0], i_ovf_09_toggle};
+            r_ovf_24_sync <= {r_ovf_24_sync[1:0], i_ovf_24_toggle};
+            if (r_ovf_09_sync[2] ^ r_ovf_09_sync[1]) r_ovf_09_cnt <= r_ovf_09_cnt + 1'b1;
+            if (r_ovf_24_sync[2] ^ r_ovf_24_sync[1]) r_ovf_24_cnt <= r_ovf_24_cnt + 1'b1;
+        end
+    end
+    assign o_dual = r_dual;
+`endif
 
     // ---------------------------------------
     // MODULE CONTROL
@@ -61,6 +105,9 @@ module smi_ctrl
         if (i_rst_b == 1'b0) begin
             r_dir <= 1'b0;
             r_channel <= 1'b0;
+`ifdef DUAL_RX
+            r_dual <= 1'b0;
+`endif
         end else begin
             if (i_cs == 1'b1) begin
                 //=============================================
@@ -80,6 +127,14 @@ module smi_ctrl
                             o_data_out[4] <= r_dir;
                             o_data_out[7:4] <= 3'b000;
                         end
+`ifdef DUAL_RX
+                        //----------------------------------------------
+                        ioc_dual_ctrl: o_data_out <= {7'b0000000, r_dual};
+                        ioc_ovf_09_lo: o_data_out <= r_ovf_09_cnt[7:0];
+                        ioc_ovf_09_hi: o_data_out <= r_ovf_09_cnt[15:8];
+                        ioc_ovf_24_lo: o_data_out <= r_ovf_24_cnt[7:0];
+                        ioc_ovf_24_hi: o_data_out <= r_ovf_24_cnt[15:8];
+`endif
                     endcase
                 end
                 //=============================================
@@ -95,6 +150,12 @@ module smi_ctrl
                         ioc_dir_select: begin
                             r_dir <= i_data_in[0];
                         end
+`ifdef DUAL_RX
+                        //----------------------------------------------
+                        ioc_dual_ctrl: begin
+                            r_dual <= i_data_in[0];
+                        end
+`endif
                     endcase
                 end
             end

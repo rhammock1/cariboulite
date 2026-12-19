@@ -287,3 +287,48 @@ int cariboulite_get_pmod_val (uint8_t *val)
 {
     return caribou_fpga_get_io_ctrl_pmod_val (&sys.fpga, val);
 }
+//=============================================================================
+// Dual-RX (cariboulite_dual.h) on the library's own instance
+//=============================================================================
+cariboulite_dual_support_en cariboulite_dual_supported(void)
+{
+    if (!ctx.initialized) return cariboulite_dual_err_not_initialized;
+    return cariboulite_dual_supported_sys(&sys);
+}
+
+int cariboulite_dual_activate(const cariboulite_dual_config_st *cfg)
+{
+    if (!ctx.initialized) return -1;
+    return cariboulite_dual_activate_sys(&sys, cfg);
+}
+
+int cariboulite_dual_deactivate(void)
+{
+    if (!ctx.initialized) return -1;
+    return cariboulite_dual_deactivate_sys(&sys);
+}
+
+bool cariboulite_dual_is_active(void)
+{
+    return ctx.initialized && cariboulite_dual_is_active_sys(&sys);
+}
+
+int cariboulite_dual_retune(cariboulite_channel_en ch, double *freq_hz, int settle_samples,
+                            cariboulite_dual_retune_report_st *report)
+{
+    if (!ctx.initialized) return -1;
+    return cariboulite_dual_retune_sys(&sys, ch, freq_hz, settle_samples, report);
+}
+
+int cariboulite_dual_read(cariboulite_channel_en ch, cariboulite_sample_complex_int16 *buffer,
+                          size_t length, int timeout_ms)
+{
+    if (!ctx.initialized) return -1;
+    return cariboulite_dual_read_sys(&sys, ch, buffer, length, timeout_ms);
+}
+
+int cariboulite_dual_get_stats(cariboulite_dual_stats_st *stats)
+{
+    if (!ctx.initialized) return -1;
+    return cariboulite_dual_get_stats_sys(&sys, stats);
+}

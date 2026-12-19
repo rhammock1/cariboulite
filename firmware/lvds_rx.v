@@ -44,7 +44,13 @@ module lvds_rx (
         state_idle: begin
           if (i_ddr_data == modem_i_sync) begin
             r_state_if   <= state_i_phase;
+`ifdef DUAL_RX
+            // keep the last word for two more clocks (rx_dual_mux may write it
+            // one clock late); bits 31:30 of the next word are then stale, and
+            // rx_dual_mux writes the constant I_SYNC '10' there instead
+`else
             o_fifo_data  <= {30'b000000000000000000000000000000, i_ddr_data};
+`endif
             r_sync_input <= i_sync_input;  // mark the sync input for this sample
           end
           r_phase_count <= 3'b111;
