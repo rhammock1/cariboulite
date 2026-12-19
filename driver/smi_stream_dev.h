@@ -80,9 +80,13 @@ typedef enum
 // SMI_STREAM_IOC_GET_VERSION: (major << 16) | minor. Feature bits below are
 // present from the given version on. Drivers older than 1.1 do not know the
 // ioctl and return -ENOTTY.
-#define SMI_STREAM_DRIVER_VERSION              ((1 << 16) | 1)
+// 1.2 appended dma_pending, dma_pending_valid and read_chunk to
+// struct smi_stream_rx_fifo_info (the ioctl copies the whole struct: user
+// space must pass the 1.2 layout to a 1.2 driver).
+#define SMI_STREAM_DRIVER_VERSION              ((1 << 16) | 2)
 #define SMI_STREAM_DRIVER_FEAT_RX_BOTH         (1 << 0)
 #define SMI_STREAM_DRIVER_FEAT_RX_FIFO_LEN     (1 << 1)
+#define SMI_STREAM_DRIVER_FEAT_RX_DMA_PENDING  (1 << 2)
 
 struct smi_stream_version
 {
@@ -98,10 +102,18 @@ struct smi_stream_rx_fifo_info
 	uint32_t kfifo_size;        // capacity of the rx kfifo
 	uint32_t dma_chunk;         // bytes per DMA period (one kfifo_in per callback)
 	uint32_t dma_periods;       // periods in the cyclic DMA buffer
-	uint32_t dma_residue;       // dmaengine residue of the cyclic transfer (informational)
+	uint32_t dma_residue;       // dmaengine residue of the cyclic transfer (bytes to the buffer end)
 	uint32_t dma_residue_valid; // 1 if dma_residue came from dmaengine_tx_status
 	uint32_t missed_chunks;     // chunks dropped because the kfifo was full (since start)
 	uint32_t state;             // smi_stream_state_en
+	// Bytes the DMA has written to the bounce buffer that are not in the
+	// kfifo yet: completed periods whose callback has not copied them (or is
+	// copying them) plus the partial current period. Sampled so that
+	// kfifo_len + dma_pending covers every byte taken off the SMI bus by the
+	// end of the ioctl. Valid only with a valid residue.
+	uint32_t dma_pending;
+	uint32_t dma_pending_valid;
+	uint32_t read_chunk;        // periods handled by the read callback (since start)
 };
 
 #ifdef __KERNEL__

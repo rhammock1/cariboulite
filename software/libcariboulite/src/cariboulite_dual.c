@@ -14,6 +14,14 @@
 #include "caribou_smi/caribou_dual_core.h"
 
 #define DUAL_DEFAULT_RING_SAMPLES   (1u << 21)      // per channel: 0.5 s at 4 Msps
+// Samples of the retuned channel dropped after the stale window (estimate,
+// to be confirmed on hardware): the receiver AGC averages 32 samples per
+// update (cariboulite_radio_set_rx_gain_control: AGCC.AVGS = 32) and takes
+// several updates to converge after a step, 8 x 32 = 256. The RXDFE
+// decimation filter transient is much shorter. The PLLs are locked before
+// RX is commanded (tune_only waits for lock), so lock time is not part of it.
+// 256 samples = 64 us at 4 Msps, 128 us at 2 Msps, 640 us at 400 ksps.
+#define DUAL_DEFAULT_SETTLE_SAMPLES 256
 #define DUAL_DEFAULT_MAX_SPS        4.0e6
 #define DUAL_READ_CHUNK_BYTES       (32 * 1024)
 #define DUAL_READ_TIMEOUT_MS        100
@@ -66,9 +74,9 @@ static double rate_hz(cariboulite_radio_sample_rate_en r)
 // hardware ops for the core
 static int op_set_state(void *ctx, caribou_demux_ch_en ch, caribou_dual_trx_state_en st)
 {
-    cariboulite_dual_st *d = (cariboulite_dual_st *)ctx;
-    cariboulite_radio_state_st *radio = radio_of(d->sys, ch);
-    cariboulite_dual_modem_set_state(&d->sys->modem, ch, st);
+    sys_st *sys = (sys_st *)ctx;
+    cariboulite_radio_state_st *radio = radio_of(sys, ch);
+    cariboulite_dual_modem_set_state(&sys->modem, ch, st);
     radio->state = (st == caribou_dual_trx_rx) ? cariboulite_radio_state_cmd_rx
                                                : cariboulite_radio_state_cmd_trx_off;
     return 0;
@@ -76,21 +84,32 @@ static int op_set_state(void *ctx, caribou_demux_ch_en ch, caribou_dual_trx_stat
 
 static int op_tune(void *ctx, caribou_demux_ch_en ch, double *freq_hz)
 {
-    cariboulite_dual_st *d = (cariboulite_dual_st *)ctx;
+    sys_st *sys = (sys_st *)ctx;
     // modem / mixer / RF front end of this channel only; no driver, FPGA
     // channel or I/Q interface change
-    return cariboulite_radio_tune_only(radio_of(d->sys, ch), true, freq_hz);
+    return cariboulite_radio_tune_only(radio_of(sys, ch), true, freq_hz);
 }
 
 static int op_query_fifo(void *ctx, caribou_dual_fifo_info_st *info)
 {
-    cariboulite_dual_st *d = (cariboulite_dual_st *)ctx;
+    sys_st *sys = (sys_st *)ctx;
     struct smi_stream_rx_fifo_info fi;
-    if (caribou_smi_get_rx_fifo_info(&d->sys->smi, &fi) != 0) return -1;
+    if (caribou_smi_get_rx_fifo_info(&sys->smi, &fi) != 0) return -1;
     info->kfifo_len = fi.kfifo_len;
     info->kfifo_size = fi.kfifo_size;
     info->dma_chunk = fi.dma_chunk;
+    info->dma_pending = fi.dma_pending;
+    info->dma_pending_valid = fi.dma_pending_valid != 0;
     return 0;
+}
+
+//=========================================================================
+void cariboulite_dual_hw_ops(sys_st *sys, caribou_dual_hw_ops_st *ops)
+{
+    ops->ctx = sys;
+    ops->set_state = op_set_state;
+    ops->tune = op_tune;
+    ops->query_fifo = op_query_fifo;
 }
 
 //=========================================================================
@@ -131,7 +150,7 @@ void cariboulite_dual_default_config(cariboulite_dual_config_st *cfg)
     cfg->s1g_fcut = cariboulite_radio_rx_f_cut_half_fs;
     cfg->hif_fcut = cariboulite_radio_rx_f_cut_half_fs;
     cfg->ring_samples = DUAL_DEFAULT_RING_SAMPLES;
-    cfg->settle_samples = 0;
+    cfg->settle_samples = DUAL_DEFAULT_SETTLE_SAMPLES;
     cfg->stale_margin_words = 0;
     cfg->max_combined_sps = 0;
 }
@@ -198,7 +217,8 @@ int cariboulite_dual_activate_sys(sys_st *sys, const cariboulite_dual_config_st 
     d->cfg = cfg;
     pthread_mutex_init(&d->ctrl, NULL);
     d->rbuf = (uint8_t *)malloc(DUAL_READ_CHUNK_BYTES);
-    caribou_dual_hw_ops_st ops = { .ctx = d, .set_state = op_set_state, .tune = op_tune, .query_fifo = op_query_fifo };
+    caribou_dual_hw_ops_st ops;
+    cariboulite_dual_hw_ops(sys, &ops);
     if (!d->rbuf || caribou_dual_core_init(&d->core, cfg.ring_samples, &ops) != 0)
     {
         free(d->rbuf);

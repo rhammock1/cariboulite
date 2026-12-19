@@ -7,14 +7,19 @@
  *     corrupted word; every framed word lands in the right channel, in order.
  *  3. sweep: HiF retunes every 20 ms for 10 s of simulated stream while S1G
  *     streams; zero S1G gaps, no pre-retune (or unsettled) HiF word leaks.
- *     The pipeline model has a randomised DMA residue up to one chunk, a
- *     random FPGA FIFO fill, random reader sizes and retunes that land in
- *     the middle of a reader read. Several rate pairs and seeds.
- *  4. negative control: with an understated bound the same simulation must
- *     detect leaks (the test has teeth).
- *  5. SPI log: a HiF retune through the real at86rf215_radio.c writes only
- *     RF24 registers (TRXOFF and RX on RF24_CMD), never an RF09 or common one.
- *  6. bound arithmetic.
+ *     The pipeline model (see sim_st) has chunk-aligned DMA periods whose
+ *     callbacks run up to one period late (so two completed periods can wait
+ *     while the next fills), a FIFO fill that sits at its (1024 + 64)-word
+ *     maximum a quarter of the time, random reader sizes, retunes that land
+ *     in the middle of a reader read and 25% zero-time retunes. Exact DMA
+ *     pending bytes (driver report) and the 2-chunk fallback. Several rate
+ *     pairs and seeds.
+ *  4. negative control: zero-time retunes give the exact bound no slack; a
+ *     bound 8 words short must leak, the correct one must not.
+ *  5. SPI log: the modem state mapping (cariboulite_dual_modem) writes only
+ *     RF24_CMD for HiF. The full real-tune SPI log, through
+ *     cariboulite_radio_tune_only, is test_dual_tune.c.
+ *  6. bound arithmetic, exact and fallback DMA terms.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -150,16 +155,36 @@ static void test_split_align(void)
 }
 
 //------------------------------------------------------------------ 3/4. sweep simulation
+/*
+ * Pipeline model (byte offsets into one combined stream):
+ *
+ *   [head, vis)        kfifo: delivered by DMA callbacks, readable
+ *   [vis, dma_done)    completed DMA periods whose callback has not run yet
+ *   [dma_done, dma_pos) the partial DMA period being written
+ *   [dma_pos, tail)    FPGA RX FIFO + SMI FIFO, up to (1024 + 64) words
+ *
+ * Periods are chunk-aligned (cyclic buffer of 4 periods). Each completed
+ * period's callback runs after a random latency in [0, one period at the
+ * nominal combined rate), in order, so up to two completed periods can wait
+ * while the next one fills. The FIFO fill wanders and sits at its maximum a
+ * quarter of the time. The mock driver reports the exact pending bytes
+ * dma_pos - vis (what GET_RX_FIFO_LEN computes from the DMA residue), or, in
+ * fallback mode, nothing (the core then assumes two chunks).
+ */
 typedef struct
 {
-    // pipeline bytes: [head, vis) visible in the kfifo, [vis, tail) hidden
-    // (FPGA FIFO + SMI + current DMA period)
     uint8_t *buf;
     uint64_t mask;
-    uint64_t head, vis, tail;
+    uint64_t head, vis, dma_pos, tail;
     uint32_t chunk;
-    uint32_t fpga_bytes_max;
-    uint64_t fpga_target;
+    uint32_t fifo_bytes_max;
+    uint64_t fifo_target;
+
+    // DMA period callbacks
+    uint64_t periods_done, periods_called;
+    uint64_t cb_due[64];                // ring, indexed by period number
+    uint64_t period_us;                 // one period at the nominal rate
+    uint64_t max_pending, max_stale;    // observed, bytes
 
     // producer
     double r09, r24;                    // words per second
@@ -169,8 +194,9 @@ typedef struct
     uint32_t hif_gen, hif_seq;
     int hif_on;
 
-    // mock driver report
-    int understate;
+    // mock driver report / retune timing
+    int exact;                          // report exact pending bytes
+    int zero_gap_pct;                   // % of retunes that take no time
 } sim_st;
 
 #define SETTLE_REQ 200
@@ -184,13 +210,34 @@ static void sim_push(sim_st *s, uint32_t w)
 
 static void sim_dma(sim_st *s)
 {
-    // a DMA period completes when the hidden part holds a whole chunk on top
-    // of what is still queued in the FPGA FIFO
-    while (s->tail - s->vis >= s->chunk + s->fpga_target)
+    // FIFO fill: a new target now and then, a quarter of them at the maximum
+    if ((rnd() & 255) == 0)
+        s->fifo_target = (rnd() & 3) == 0 ? s->fifo_bytes_max : (rnd_range(0, s->fifo_bytes_max) & ~3ull);
+    // the DMA drains the FIFO down to the target (it never runs ahead of the
+    // producer, and the FIFO never exceeds its depth)
+    if (s->tail - s->dma_pos > s->fifo_target) s->dma_pos = s->tail - s->fifo_target;
+    if (s->tail - s->dma_pos > s->fifo_bytes_max) s->dma_pos = s->tail - s->fifo_bytes_max;
+
+    // periods completing now get a callback time
+    while ((s->periods_done + 1) * s->chunk <= s->dma_pos)
     {
-        s->vis += s->chunk;
-        s->fpga_target = rnd_range(0, s->fpga_bytes_max) & ~3ull;
+        uint64_t due = s->t_us + rnd_range(0, s->period_us - 1);
+        if (s->periods_done > s->periods_called)
+        {
+            uint64_t prev = s->cb_due[(s->periods_done - 1) & 63];
+            if (due < prev) due = prev;     // callbacks run in order
+        }
+        s->cb_due[s->periods_done & 63] = due;
+        s->periods_done++;
     }
+    // callbacks that are due move their period into the kfifo
+    while (s->periods_called < s->periods_done && s->cb_due[s->periods_called & 63] <= s->t_us)
+    {
+        s->periods_called++;
+        s->vis = s->periods_called * s->chunk;
+    }
+    if (s->dma_pos - s->vis > s->max_pending) s->max_pending = s->dma_pos - s->vis;
+    if (s->tail - s->vis > s->max_stale) s->max_stale = s->tail - s->vis;
 }
 
 static void sim_step_us(sim_st *s, uint64_t us)
@@ -227,8 +274,8 @@ static void sim_step_us(sim_st *s, uint64_t us)
             }
         }
         s->t_us++;
+        sim_dma(s);
     }
-    sim_dma(s);
 }
 
 static int mock_set_state(void *ctx, caribou_demux_ch_en ch, caribou_dual_trx_state_en st)
@@ -243,8 +290,10 @@ static int mock_tune(void *ctx, caribou_demux_ch_en ch, double *f)
     sim_st *s = (sim_st *)ctx;
     (void)f;
     if (ch != caribou_demux_ch_hif) return 0;
-    // the retune takes 0.2..3 ms of real time: S1G keeps streaming
-    sim_step_us(s, rnd_range(200, 3000));
+    // the retune takes 0.2..3 ms of real time (S1G keeps streaming), or, for
+    // a share of the retunes, no time at all: then the last pre-retune HiF
+    // word is the newest word in the pipeline and the bound has no slack
+    if ((int)rnd_range(0, 99) >= s->zero_gap_pct) sim_step_us(s, rnd_range(200, 3000));
     s->hif_gen++;
     s->hif_seq = 0;
     return 0;
@@ -255,17 +304,28 @@ static int mock_query(void *ctx, caribou_dual_fifo_info_st *fi)
     sim_st *s = (sim_st *)ctx;
     fi->kfifo_len = (uint32_t)(s->vis - s->head);
     fi->kfifo_size = 6 * 512 * 1024;
-    fi->dma_chunk = s->understate ? 4 : s->chunk;
-    if (s->understate) fi->kfifo_len /= 4;
+    fi->dma_chunk = s->chunk;
+    fi->dma_pending = (uint32_t)(s->dma_pos - s->vis);
+    fi->dma_pending_valid = s->exact != 0;
     return 0;
 }
 
 typedef struct
 {
     uint64_t s1g_got, s1g_gaps, hif_got, hif_leaks, hif_unsettled, retunes, framing;
-    uint64_t window_sum;
+    uint64_t window_sum, window_max;
+    uint64_t max_pending, max_stale, period_us;
     double hif_yield;
 } sweep_result_st;
+
+typedef struct
+{
+    int exact;              // driver reports exact pending bytes
+    int zero_gap_pct;       // % of retunes that take no time
+    int smi_fifo_words;     // < 0: library default
+    double seconds;
+    int dwell_ms;
+} sweep_opts_st;
 
 static void drain_and_check(caribou_dual_core_st *c, sim_st *s, uint32_t *s1g_expect, int *s1g_started,
                             sweep_result_st *r)
@@ -294,8 +354,10 @@ static void drain_and_check(caribou_dual_core_st *c, sim_st *s, uint32_t *s1g_ex
     }
 }
 
-static sweep_result_st run_sweep(double r09, double r24, uint64_t seed, int understate, double seconds, int dwell_ms)
+static sweep_result_st run_sweep(double r09, double r24, uint64_t seed, const sweep_opts_st *o)
 {
+    double seconds = o->seconds;
+    int dwell_ms = o->dwell_ms;
     sim_st s;
     caribou_dual_core_st c;
     sweep_result_st r;
@@ -309,19 +371,18 @@ static sweep_result_st run_sweep(double r09, double r24, uint64_t seed, int unde
     s.mask = (1ull << 24) - 1;
     s.buf = (uint8_t *)malloc(s.mask + 1);
     s.chunk = 128 * 1024;
-    s.fpga_bytes_max = CARIBOU_DUAL_FPGA_FIFO_WORDS * 4;
+    s.fifo_bytes_max = (CARIBOU_DUAL_FPGA_FIFO_WORDS + CARIBOU_DUAL_SMI_FIFO_WORDS) * 4;
+    s.fifo_target = s.fifo_bytes_max;
+    s.period_us = (uint64_t)(s.chunk / (4.0 * (r09 + r24)) * 1e6);
     s.r09 = r09; s.r24 = r24;
     s.hif_on = 1;
     s.hif_seq = SETTLE_REQ;             // the stream start counts as settled
-    s.understate = understate;
+    s.exact = o->exact;
+    s.zero_gap_pct = o->zero_gap_pct;
 
     caribou_dual_hw_ops_st ops = { .ctx = &s, .set_state = mock_set_state, .tune = mock_tune, .query_fifo = mock_query };
     caribou_dual_core_init(&c, 1 << 20, &ops);
-    if (understate)
-    {
-        c.fpga_fifo_words = 0;
-        c.smi_fifo_words = 0;
-    }
+    if (o->smi_fifo_words >= 0) c.smi_fifo_words = (uint32_t)o->smi_fifo_words;
 
     uint64_t end_us = (uint64_t)(seconds * 1e6);
     uint64_t next_retune = (uint64_t)dwell_ms * 1000;
@@ -346,6 +407,7 @@ static sweep_result_st run_sweep(double r09, double r24, uint64_t seed, int unde
                 caribou_dual_core_retune(&c, caribou_demux_ch_hif, &f, SETTLE_REQ, &info);
                 r.retunes++;
                 r.window_sum += info.window_words;
+                if (info.window_words > r.window_max) r.window_max = info.window_words;
                 next_retune += (uint64_t)dwell_ms * 1000;
             }
             caribou_dual_core_reader_end(&c, rbuf, (ssize_t)n);
@@ -358,6 +420,7 @@ static sweep_result_st run_sweep(double r09, double r24, uint64_t seed, int unde
             caribou_dual_core_retune(&c, caribou_demux_ch_hif, &f, SETTLE_REQ, &info);
             r.retunes++;
             r.window_sum += info.window_words;
+            if (info.window_words > r.window_max) r.window_max = info.window_words;
             next_retune += (uint64_t)dwell_ms * 1000;
             drain_and_check(&c, &s, &s1g_expect, &s1g_started, &r);
         }
@@ -368,6 +431,9 @@ static sweep_result_st run_sweep(double r09, double r24, uint64_t seed, int unde
     caribou_demux_stats_st st;
     caribou_dual_core_get_stats(&c, &st);
     r.framing = st.framing_errors;
+    r.max_pending = s.max_pending;
+    r.max_stale = s.max_stale;
+    r.period_us = s.period_us;
     // every S1G word produced and fully transferred must have arrived
     // (the tail still in the hidden part of the pipeline is not counted)
     uint64_t s1g_in_flight_max = (s.tail - s.head) / 4 + 16;
@@ -378,9 +444,22 @@ static sweep_result_st run_sweep(double r09, double r24, uint64_t seed, int unde
     return r;
 }
 
+static void print_sweep(const char *name, uint64_t seed, const sweep_result_st *r, double rate)
+{
+    printf("  %-26s seed %" PRIu64 ": retunes %" PRIu64 ", S1G %" PRIu64 " gaps %" PRIu64
+           ", HiF %" PRIu64 " (yield %.1f%%) leaks %" PRIu64 " unsettled %" PRIu64
+           ", window mean %.0f / max %" PRIu64 " words (%.1f / %.1f ms), max DMA pending %.2f chunks\n",
+           name, seed, r->retunes, r->s1g_got, r->s1g_gaps, r->hif_got, 100 * r->hif_yield,
+           r->hif_leaks, r->hif_unsettled,
+           r->retunes ? (double)r->window_sum / r->retunes : 0, r->window_max,
+           r->retunes ? 1e3 * (double)r->window_sum / r->retunes / rate : 0, 1e3 * (double)r->window_max / rate,
+           (double)r->max_pending / (128 * 1024));
+}
+
 static void test_sweep(void)
 {
-    printf("test_sweep (HiF retune every 20 ms for 10 s, S1G streaming)\n");
+    printf("test_sweep (HiF retune every 20 ms for 10 s, S1G streaming; callback latency up to one period;\n"
+           "            25%% of retunes take no time; exact DMA pending, then the 2-chunk fallback)\n");
     struct { double r09, r24; const char *name; } cfgs[] = {
         {2e6, 2e6, "2+2 Msps"},
         {1e6, 1e6, "1+1 Msps"},
@@ -388,41 +467,66 @@ static void test_sweep(void)
         {2e6, 500e3, "2+0.5 Msps"},
         {4e6, 4e6, "4+4 Msps (bus permitting)"},
     };
-    for (unsigned k = 0; k < sizeof(cfgs) / sizeof(cfgs[0]); k++)
+    for (int exact = 1; exact >= 0; exact--)
     {
-        for (uint64_t seed = 1; seed <= 3; seed++)
+        printf(" %s\n", exact ? "exact DMA pending (driver report)" : "fallback: 2 chunks (no driver report)");
+        for (unsigned k = 0; k < sizeof(cfgs) / sizeof(cfgs[0]); k++)
         {
-            sweep_result_st r = run_sweep(cfgs[k].r09, cfgs[k].r24, seed * 7 + k, 0, 10.0, 20);
-            printf("  %-26s seed %" PRIu64 ": retunes %" PRIu64 ", S1G %" PRIu64 " gaps %" PRIu64
-                   ", HiF %" PRIu64 " (yield %.1f%%) leaks %" PRIu64 " unsettled %" PRIu64
-                   ", mean window %.0f words (%.1f ms)\n",
-                   cfgs[k].name, seed, r.retunes, r.s1g_got, r.s1g_gaps, r.hif_got, 100 * r.hif_yield,
-                   r.hif_leaks, r.hif_unsettled,
-                   r.retunes ? (double)r.window_sum / r.retunes : 0,
-                   r.retunes ? 1e3 * (double)r.window_sum / r.retunes / (cfgs[k].r09 + cfgs[k].r24) : 0);
-            CHECK(r.retunes >= 490, "retunes %" PRIu64, r.retunes);
-            CHECK(r.s1g_gaps == 0, "S1G gaps %" PRIu64, r.s1g_gaps);
-            CHECK(r.s1g_got > (uint64_t)(cfgs[k].r09 * 9.9), "S1G got %" PRIu64, r.s1g_got);
-            CHECK(r.hif_leaks == 0, "HiF pre-retune leaks %" PRIu64, r.hif_leaks);
-            CHECK(r.hif_unsettled == 0, "HiF unsettled %" PRIu64, r.hif_unsettled);
-            CHECK(r.framing == 0, "framing %" PRIu64, r.framing);
+            for (uint64_t seed = 1; seed <= (exact ? 3u : 2u); seed++)
+            {
+                sweep_opts_st o = { .exact = exact, .zero_gap_pct = 25, .smi_fifo_words = -1, .seconds = 10.0, .dwell_ms = 20 };
+                sweep_result_st r = run_sweep(cfgs[k].r09, cfgs[k].r24, seed * 7 + k + 100 * (1 - exact), &o);
+                print_sweep(cfgs[k].name, seed, &r, cfgs[k].r09 + cfgs[k].r24);
+                CHECK(r.retunes >= 490, "retunes %" PRIu64, r.retunes);
+                CHECK(r.s1g_gaps == 0, "S1G gaps %" PRIu64, r.s1g_gaps);
+                CHECK(r.s1g_got > (uint64_t)(cfgs[k].r09 * 9.9), "S1G got %" PRIu64, r.s1g_got);
+                CHECK(r.hif_leaks == 0, "HiF pre-retune leaks %" PRIu64, r.hif_leaks);
+                CHECK(r.hif_unsettled == 0, "HiF unsettled %" PRIu64, r.hif_unsettled);
+                CHECK(r.framing == 0, "framing %" PRIu64, r.framing);
+                // the model must actually exercise two completed periods waiting
+                CHECK(r.max_pending > 2ull * 128 * 1024 - 64 * 1024, "max DMA pending %" PRIu64 " never near 2 chunks", r.max_pending);
+            }
         }
     }
     // a slower sweep shows the HiF yield once the dwell is longer than the window
-    sweep_result_st r = run_sweep(2e6, 2e6, 99, 0, 10.0, 100);
-    printf("  2+2 Msps, 100 ms dwell: HiF yield %.1f%%, leaks %" PRIu64 ", S1G gaps %" PRIu64 "\n",
-           100 * r.hif_yield, r.hif_leaks, r.s1g_gaps);
-    CHECK(r.hif_leaks == 0 && r.s1g_gaps == 0 && r.hif_unsettled == 0, "100 ms dwell");
-    CHECK(r.hif_yield > 0.5, "100 ms dwell yield %.2f", r.hif_yield);
+    for (int exact = 1; exact >= 0; exact--)
+    {
+        sweep_opts_st o = { .exact = exact, .zero_gap_pct = 25, .smi_fifo_words = -1, .seconds = 10.0, .dwell_ms = 100 };
+        sweep_result_st r = run_sweep(2e6, 2e6, 99, &o);
+        printf("  2+2 Msps, 100 ms dwell, %s: HiF yield %.1f%%, leaks %" PRIu64 ", unsettled %" PRIu64 ", S1G gaps %" PRIu64 "\n",
+               exact ? "exact" : "fallback", 100 * r.hif_yield, r.hif_leaks, r.hif_unsettled, r.s1g_gaps);
+        CHECK(r.hif_leaks == 0 && r.s1g_gaps == 0 && r.hif_unsettled == 0, "100 ms dwell");
+        CHECK(r.hif_yield > 0.5, "100 ms dwell yield %.2f", r.hif_yield);
+    }
 }
 
 static void test_negative_control(void)
 {
-    printf("test_negative_control (understated bound must leak)\n");
-    sweep_result_st r = run_sweep(2e6, 2e6, 5, 1, 2.0, 20);
-    printf("  leaks %" PRIu64 " unsettled %" PRIu64 " S1G gaps %" PRIu64 "\n", r.hif_leaks, r.hif_unsettled, r.s1g_gaps);
-    CHECK(r.hif_leaks > 0, "the simulation did not detect an understated bound");
+    // Every retune takes no time and the FIFO sits at its maximum a quarter of
+    // the time, so the exact bound has zero slack. Understating it by 8 words
+    // (SMI FIFO 56 instead of 64) must show up as leaked or unsettled HiF
+    // words; the same run with the correct bound must be clean.
+    printf("test_negative_control (bound understated by 8 words must leak; exact bound, zero-time retunes)\n");
+    sweep_opts_st bad = { .exact = 1, .zero_gap_pct = 100, .smi_fifo_words = CARIBOU_DUAL_SMI_FIFO_WORDS - 8, .seconds = 4.0, .dwell_ms = 20 };
+    sweep_result_st r = run_sweep(2e6, 2e6, 5, &bad);
+    printf("  understated: leaks %" PRIu64 " unsettled %" PRIu64 " S1G gaps %" PRIu64 " (%" PRIu64 " retunes)\n",
+           r.hif_leaks, r.hif_unsettled, r.s1g_gaps, r.retunes);
+    CHECK(r.hif_leaks + r.hif_unsettled > 0, "the simulation did not detect a bound 8 words short");
     CHECK(r.s1g_gaps == 0, "S1G gaps %" PRIu64, r.s1g_gaps);
+
+    sweep_opts_st good = bad;
+    good.smi_fifo_words = -1;
+    r = run_sweep(2e6, 2e6, 5, &good);
+    printf("  correct:     leaks %" PRIu64 " unsettled %" PRIu64 " S1G gaps %" PRIu64 " (%" PRIu64 " retunes)\n",
+           r.hif_leaks, r.hif_unsettled, r.s1g_gaps, r.retunes);
+    CHECK(r.hif_leaks == 0 && r.hif_unsettled == 0, "the exact bound leaked with zero-time retunes");
+
+    // fallback (2 chunks) with the same zero-slack retunes
+    good.exact = 0;
+    r = run_sweep(2e6, 2e6, 6, &good);
+    printf("  fallback:    leaks %" PRIu64 " unsettled %" PRIu64 " (max DMA pending %.2f chunks)\n",
+           r.hif_leaks, r.hif_unsettled, (double)r.max_pending / (128 * 1024));
+    CHECK(r.hif_leaks == 0 && r.hif_unsettled == 0, "the 2-chunk fallback leaked");
 }
 
 //------------------------------------------------------------------ 5. SPI log
@@ -508,10 +612,18 @@ static void test_spi_log(void)
 }
 
 //------------------------------------------------------------------ 6. bound
+static int bound_q_valid;
+static int bound_query(void *ctx, caribou_dual_fifo_info_st *fi)
+{
+    (void)ctx;
+    fi->kfifo_len = 4000; fi->kfifo_size = 6 * 512 * 1024; fi->dma_chunk = 65536;
+    fi->dma_pending = 200000; fi->dma_pending_valid = bound_q_valid != 0;
+    return 0;
+}
 static void test_bound(void)
 {
     printf("test_bound\n");
-    caribou_dual_stale_inputs_st in = { .kfifo_bytes = 1001, .reader_inflight_bytes = 64, .dma_chunk_bytes = 131072,
+    caribou_dual_stale_inputs_st in = { .kfifo_bytes = 1001, .reader_inflight_bytes = 64, .dma_pending_bytes = 131072,
                                         .demux_residue_bytes = 3, .fpga_fifo_words = 1024, .smi_fifo_words = 64,
                                         .margin_words = 10 };
     // ceil((1001+64+131072+3)/4) = ceil(132140/4) = 33035
@@ -526,7 +638,22 @@ static void test_bound(void)
     caribou_dual_core_retune(&c, caribou_demux_ch_hif, &f, 5, &info);
     CHECK(!info.fifo_query_ok && info.inputs.kfifo_bytes == 6ull * 512 * 1024, "fallback kfifo %" PRIu64, info.inputs.kfifo_bytes);
     CHECK(info.settle_words == 5, "settle");
+    CHECK(info.inputs.dma_pending_bytes == 2ull * CARIBOU_DUAL_DEFAULT_CHUNK, "query failure: DMA term %" PRIu64, info.inputs.dma_pending_bytes);
     caribou_dual_core_free(&c);
+
+    // driver reports exact pending bytes / does not (2-chunk fallback)
+    for (int valid = 1; valid >= 0; valid--)
+    {
+        bound_q_valid = valid;
+        caribou_dual_hw_ops_st qops = { .query_fifo = bound_query };
+        caribou_dual_core_init(&c, 16, &qops);
+        caribou_dual_core_retune(&c, caribou_demux_ch_hif, &f, 0, &info);
+        uint64_t want_dma = valid ? 200000 : 2ull * 65536;
+        CHECK(info.fifo_query_ok && info.dma_exact == (valid != 0) && info.inputs.dma_pending_bytes == want_dma,
+              "valid %d: exact %d DMA term %" PRIu64, valid, info.dma_exact, info.inputs.dma_pending_bytes);
+        CHECK(info.window_words == (4000 + want_dma) / 4 + 1024 + 64, "valid %d: window %" PRIu64, valid, info.window_words);
+        caribou_dual_core_free(&c);
+    }
 }
 
 int main(void)

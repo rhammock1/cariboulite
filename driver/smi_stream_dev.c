@@ -587,7 +587,8 @@ static long smi_stream_ioctl(struct file *file, unsigned int cmd, unsigned long 
     {
         struct smi_stream_version v = {
             .version = SMI_STREAM_DRIVER_VERSION,
-            .features = SMI_STREAM_DRIVER_FEAT_RX_BOTH | SMI_STREAM_DRIVER_FEAT_RX_FIFO_LEN,
+            .features = SMI_STREAM_DRIVER_FEAT_RX_BOTH | SMI_STREAM_DRIVER_FEAT_RX_FIFO_LEN |
+                        SMI_STREAM_DRIVER_FEAT_RX_DMA_PENDING,
         };
         if (copy_to_user((void *)arg, &v, sizeof(v)))
         {
@@ -599,6 +600,7 @@ static long smi_stream_ioctl(struct file *file, unsigned int cmd, unsigned long 
     case SMI_STREAM_IOC_GET_RX_FIFO_LEN:
     {
         struct smi_stream_rx_fifo_info info;
+        uint32_t chunk_idx;
         memset(&info, 0, sizeof(info));
 
         // read_lock: no read() is copying out of the kfifo while we sample
@@ -607,7 +609,14 @@ static long smi_stream_ioctl(struct file *file, unsigned int cmd, unsigned long 
         {
             return -EINTR;
         }
+        // Order matters for dma_pending to be an upper bound: the callback
+        // count first (a chunk copied after this point is still counted as
+        // pending), then the kfifo length, then the DMA position.
+        chunk_idx = READ_ONCE(inst->current_read_chunk);
+        smp_rmb();
+        info.read_chunk = chunk_idx;
         info.kfifo_len = kfifo_len(&inst->rx_fifo);
+        smp_rmb();
         info.kfifo_size = kfifo_size(&inst->rx_fifo);
         info.dma_chunk = DMA_BOUNCE_BUFFER_SIZE / 4;
         info.dma_periods = 4;
@@ -617,10 +626,17 @@ static long smi_stream_ioctl(struct file *file, unsigned int cmd, unsigned long 
         {
             struct dma_tx_state txstate;
             enum dma_status st = dmaengine_tx_status(inst->smi_inst->dma_chan, inst->rx_cookie, &txstate);
-            if (st == DMA_IN_PROGRESS || st == DMA_PAUSED)
+            if ((st == DMA_IN_PROGRESS || st == DMA_PAUSED) && txstate.residue <= DMA_BOUNCE_BUFFER_SIZE)
             {
+                // residue: bytes from the DMA write position to the end of
+                // the cyclic buffer; the callback copies period
+                // (current_read_chunk % 4) next
+                uint32_t pos = (uint32_t)(DMA_BOUNCE_BUFFER_SIZE - txstate.residue);
+                uint32_t consumed = (chunk_idx % 4) * (DMA_BOUNCE_BUFFER_SIZE / 4);
                 info.dma_residue = txstate.residue;
                 info.dma_residue_valid = 1;
+                info.dma_pending = (pos + DMA_BOUNCE_BUFFER_SIZE - consumed) % DMA_BOUNCE_BUFFER_SIZE;
+                info.dma_pending_valid = 1;
             }
         }
         mutex_unlock(&inst->read_lock);
@@ -678,7 +694,10 @@ static void stream_smi_read_dma_callback(void *param)
     
     inst->readable = true;
     wake_up_interruptible(&inst->poll_event);
-    inst->current_read_chunk++;
+    // the kfifo update must be visible before the period count moves
+    // (SMI_STREAM_IOC_GET_RX_FIFO_LEN reads the count first)
+    smp_wmb();
+    WRITE_ONCE(inst->current_read_chunk, inst->current_read_chunk + 1);
 }
 
 /***************************************************************************/

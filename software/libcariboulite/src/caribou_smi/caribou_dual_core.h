@@ -20,15 +20,20 @@
  *  3. after the retune commands complete, snapshot an upper bound N of the
  *     words that may still be in flight between the modem and the demux:
  *
- *        N = ceil((kfifo_len + reader_inflight + dma_chunk + demux_residue) / 4)
+ *        N = ceil((kfifo_len + reader_inflight + dma_pending + demux_residue) / 4)
  *            + fpga_fifo_words + smi_fifo_words + margin_words
  *
- *     kfifo_len comes from SMI_STREAM_IOC_GET_RX_FIFO_LEN (queried first),
- *     reader_inflight is the size of the read() the reader thread has issued
- *     and not yet fed (set before read(), cleared under the lock after the
- *     feed), dma_chunk is one cyclic DMA period (the kfifo_in() unit; the
- *     bound assumes the DMA callback runs within one period), and the FPGA
- *     RX FIFO depth covers words not yet on the bus,
+ *     kfifo_len and dma_pending come from SMI_STREAM_IOC_GET_RX_FIFO_LEN
+ *     (queried first). dma_pending is what the DMA has written to the bounce
+ *     buffer that is not in the kfifo yet: every completed period whose
+ *     callback has not run (or is mid-copy) plus the partial current period,
+ *     computed by the driver from the dmaengine residue and its callback
+ *     count. When the driver cannot report it, two periods are assumed (one
+ *     completed period waiting for its callback + the partial one; this
+ *     fallback assumes the callback runs within one period). reader_inflight
+ *     is the size of the read() the reader thread has issued and not yet fed
+ *     (set before read(), cleared under the lock after the feed). The FPGA RX
+ *     FIFO and SMI FIFO depths cover words not yet written by the DMA,
  *  4. arm the demux: drop every word of ch among the next N words of the
  *     combined stream, then settle_words more words of ch.
  *
@@ -59,6 +64,8 @@ typedef struct
     uint32_t kfifo_len;
     uint32_t kfifo_size;
     uint32_t dma_chunk;
+    uint32_t dma_pending;           // valid only with dma_pending_valid
+    bool dma_pending_valid;
 } caribou_dual_fifo_info_st;
 
 // hardware operations used by the retune (mocked in the unit tests)
@@ -74,7 +81,7 @@ typedef struct
 {
     uint64_t kfifo_bytes;
     uint64_t reader_inflight_bytes;
-    uint64_t dma_chunk_bytes;
+    uint64_t dma_pending_bytes;     // exact (driver) or 2 periods (fallback)
     uint64_t demux_residue_bytes;
     uint64_t fpga_fifo_words;
     uint64_t smi_fifo_words;
@@ -87,6 +94,7 @@ typedef struct
     uint64_t settle_words;
     caribou_dual_stale_inputs_st inputs;
     bool fifo_query_ok;             // false: kfifo_size was used for kfifo_len
+    bool dma_exact;                 // true: the driver reported dma_pending
     int tune_result;                // ops.tune() return value
     uint32_t seq;                   // retune sequence number of this channel
 } caribou_dual_retune_info_st;

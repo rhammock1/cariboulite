@@ -53,7 +53,9 @@ typedef struct
     cariboulite_radio_f_cut_en s1g_fcut;
     cariboulite_radio_f_cut_en hif_fcut;
     size_t ring_samples;            // per channel ring capacity; 0 = default
-    uint32_t settle_samples;        // HiF/S1G samples dropped after the stale window of a retune
+    uint32_t settle_samples;        // samples of the retuned channel dropped after the stale window;
+                                    // default 256 (AGC settling estimate, see cariboulite_dual.c);
+                                    // 0 = none (the first samples then include the AGC transient)
     uint32_t stale_margin_words;    // added to the stale bound (dual_stale_margin_words)
     double max_combined_sps;        // 0 = default (4e6, or CARIBOULITE_DUAL_MAX_SPS)
 } cariboulite_dual_config_st;

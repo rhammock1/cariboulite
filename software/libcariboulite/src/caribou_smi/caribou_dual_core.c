@@ -41,7 +41,7 @@ void caribou_dual_core_reset(caribou_dual_core_st *c)
 uint64_t caribou_dual_stale_bound_words(const caribou_dual_stale_inputs_st *in)
 {
     uint64_t bytes = in->kfifo_bytes + in->reader_inflight_bytes +
-                     in->dma_chunk_bytes + in->demux_residue_bytes;
+                     in->dma_pending_bytes + in->demux_residue_bytes;
     return (bytes + CARIBOU_DEMUX_WORD_BYTES - 1) / CARIBOU_DEMUX_WORD_BYTES +
            in->fpga_fifo_words + in->smi_fifo_words + in->margin_words;
 }
@@ -109,13 +109,22 @@ int caribou_dual_core_retune(caribou_dual_core_st *c, caribou_demux_ch_en ch,
     if (r.fifo_query_ok)
     {
         r.inputs.kfifo_bytes = fi.kfifo_len;
-        r.inputs.dma_chunk_bytes = fi.dma_chunk ? fi.dma_chunk : c->default_dma_chunk;
+        if (fi.dma_pending_valid)
+        {
+            r.inputs.dma_pending_bytes = fi.dma_pending;
+            r.dma_exact = true;
+        }
+        else
+        {
+            // one completed period waiting for its callback + the partial one
+            r.inputs.dma_pending_bytes = 2ull * (fi.dma_chunk ? fi.dma_chunk : c->default_dma_chunk);
+        }
     }
     else
     {
         // unknown fill level: assume a full kfifo
         r.inputs.kfifo_bytes = fi.kfifo_size ? fi.kfifo_size : 6ull * 4 * c->default_dma_chunk;
-        r.inputs.dma_chunk_bytes = c->default_dma_chunk;
+        r.inputs.dma_pending_bytes = 2ull * c->default_dma_chunk;
     }
     r.inputs.reader_inflight_bytes = __atomic_load_n(&c->reading_req, __ATOMIC_SEQ_CST);
     r.inputs.demux_residue_bytes = caribou_demux_residue_bytes(&c->demux);
