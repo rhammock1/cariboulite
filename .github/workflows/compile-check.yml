@@ -1,0 +1,17 @@
+name: compile-check
+
+on:
+  push:
+    branches: [stable]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  trixie-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Driver, DKMS and userspace compile-check
+        run: ci/compile-check.sh
