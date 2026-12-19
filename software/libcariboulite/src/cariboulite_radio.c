@@ -72,26 +72,29 @@ int cariboulite_radio_dispose(cariboulite_radio_state_st* radio)
 //=======================================================================================
 int cariboulite_radio_ext_ref ( sys_st *sys, cariboulite_ext_ref_freq_en ref)
 {
+    // RF_CLKO (common modem register) is written only when its value changes
+    bool clko_same = (sys->ext_ref_clko_applied == (int)ref + 1);
     switch(ref)
     {
         case cariboulite_ext_ref_26mhz:
             ZF_LOGD("Setting ext_ref = 26MHz");
-            at86rf215_set_clock_output(&sys->modem, at86rf215_drive_current_8ma, at86rf215_clock_out_freq_26mhz);
+            if (!clko_same) at86rf215_set_clock_output(&sys->modem, at86rf215_drive_current_8ma, at86rf215_clock_out_freq_26mhz);
             rffc507x_setup_reference_freq(&sys->mixer, 26e6);
             break;
         case cariboulite_ext_ref_32mhz:
             ZF_LOGD("Setting ext_ref = 32MHz");
-            at86rf215_set_clock_output(&sys->modem, at86rf215_drive_current_8ma, at86rf215_clock_out_freq_32mhz);
+            if (!clko_same) at86rf215_set_clock_output(&sys->modem, at86rf215_drive_current_8ma, at86rf215_clock_out_freq_32mhz);
             rffc507x_setup_reference_freq(&sys->mixer, 32e6);
             break;
         case cariboulite_ext_ref_off:
             ZF_LOGD("Setting ext_ref = OFF");
-            at86rf215_set_clock_output(&sys->modem, at86rf215_drive_current_8ma, at86rf215_clock_out_freq_off);
+            if (!clko_same) at86rf215_set_clock_output(&sys->modem, at86rf215_drive_current_8ma, at86rf215_clock_out_freq_off);
             break;
         default:
             return -1;
         break;
     }
+    sys->ext_ref_clko_applied = (int)ref + 1;
     return 0;
 }
 
@@ -953,7 +956,10 @@ int cariboulite_radio_tune_only(cariboulite_radio_state_st* radio,
         else if ( f_rf >= CARIBOULITE_2G4_MIN && 
                 f_rf < CARIBOULITE_2G4_MAX )
         {
-			cariboulite_radio_ext_ref (radio->sys, cariboulite_ext_ref_off);
+            // In dual RX the clock output stays on (no RF_CLKO write, a common
+            // modem register, during a HiF retune); otherwise it is switched
+            // off in bypass as before.
+			cariboulite_radio_ext_ref (radio->sys, radio->sys->dual ? cariboulite_ext_ref_32mhz : cariboulite_ext_ref_off);
             // region #2 - bypass mode
             // setup modem frequency <= f_rf
             modem_act_freq = (double)at86rf215_setup_channel (&radio->sys->modem, 

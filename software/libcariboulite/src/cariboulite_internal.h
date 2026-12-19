@@ -108,6 +108,12 @@ typedef struct sys_st_t
 
 	// Dual-RX runtime (cariboulite_dual.c); NULL unless dual RX is active
 	struct cariboulite_dual_st_t* dual;
+
+	// RF_CLKO value last written by cariboulite_radio_ext_ref():
+	// 0 = unknown (always write), otherwise cariboulite_ext_ref_freq_en + 1.
+	// RF_CLKO is a common modem register; skipping unchanged writes keeps a
+	// HiF retune from touching anything outside RF24 and the mixer.
+	int ext_ref_clko_applied;
 } sys_st;
 
 #ifdef __cplusplus

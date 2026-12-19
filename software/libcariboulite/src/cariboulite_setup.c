@@ -316,6 +316,7 @@ int cariboulite_init_submodules (sys_st* sys)
     //------------------------------------------------------
     ZF_LOGD("INIT MODEM - AT86RF215");
     res = at86rf215_init(&sys->modem, &sys->spi_dev);
+    sys->ext_ref_clko_applied = 0;      // modem (re)initialised: RF_CLKO unknown
     if (res < 0)
     {
         ZF_LOGE("Error initializing modem 'at86rf215'");

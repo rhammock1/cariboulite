@@ -574,6 +574,7 @@ int cariboulite_test_modem_communication(void *context, void* test_context, int 
 	production_sequence_st* prod = (production_sequence_st*)test_context;
 	
 	int res = at86rf215_init(&sys->modem, &sys->spi_dev);
+	sys->ext_ref_clko_applied = 0;
     if (res < 0)
     {
         ZF_LOGE("Error initializing modem 'at86rf215'");
