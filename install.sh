@@ -27,10 +27,12 @@ git submodule update
 printf "\n[  2  ] ${GREEN}Updating system and installing dependencies...${NC}\n"
 sudo apt-get update
 # Raspberry Pi OS (bookworm / trixie): the headers metapackage of the running
-# kernel flavour, e.g. 6.18.65+rpt-rpi-v8 -> linux-headers-rpi-v8
+# kernel flavour (e.g. 6.18.65+rpt-rpi-v8 -> linux-headers-rpi-v8, follows
+# upgrades) plus the headers of the running kernel itself (the metapackage may
+# already point at a newer kernel than the one booted)
 KERNEL_RELEASE=$(uname -r)
 case "${KERNEL_RELEASE}" in
-    *+rpt-*) sudo apt-get -y install "linux-headers-${KERNEL_RELEASE##*+rpt-}" ;; # raspberry pi os
+    *+rpt-*) sudo apt-get -y install "linux-headers-${KERNEL_RELEASE##*+rpt-}" "linux-headers-${KERNEL_RELEASE}" ;; # raspberry pi os
     *) sudo apt-get -y install raspberrypi-kernel-headers ;; # older raspbian
 esac
 sudo apt-get -y install linux-headers-raspi # ubuntu

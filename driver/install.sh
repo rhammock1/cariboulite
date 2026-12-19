@@ -24,7 +24,7 @@ install() {
     sudo apt-get update
     local krel=$(uname -r)
     case "${krel}" in
-        *+rpt-*) sudo apt-get -y install "linux-headers-${krel##*+rpt-}" ;; # raspberry pi os (bookworm / trixie)
+        *+rpt-*) sudo apt-get -y install "linux-headers-${krel##*+rpt-}" "linux-headers-${krel}" ;; # raspberry pi os (bookworm / trixie)
         *) sudo apt-get -y install raspberrypi-kernel-headers ;; # older raspbian
     esac
     sudo apt-get -y install module-assistant pkg-config libncurses-dev cmake git
