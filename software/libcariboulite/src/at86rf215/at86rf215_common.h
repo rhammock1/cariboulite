@@ -146,6 +146,7 @@ typedef struct
     bool override_cal;
     at86rf215_events_st events;
 	int num_interrupts;
+    uint32_t reset_count;   // incremented by every chip reset (register caches above this layer)
 } at86rf215_st;
 
 

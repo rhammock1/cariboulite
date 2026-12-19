@@ -111,9 +111,12 @@ typedef struct sys_st_t
 
 	// RF_CLKO value last written by cariboulite_radio_ext_ref():
 	// 0 = unknown (always write), otherwise cariboulite_ext_ref_freq_en + 1.
+	// A modem reset after the write (at86rf215_reset / _chip_reset_with_spi)
+	// also makes it unknown.
 	// RF_CLKO is a common modem register; skipping unchanged writes keeps a
 	// HiF retune from touching anything outside RF24 and the mixer.
 	int ext_ref_clko_applied;
+	uint32_t ext_ref_clko_reset_count;   // modem.reset_count when it was written
 } sys_st;
 
 #ifdef __cplusplus

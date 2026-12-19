@@ -12,13 +12,16 @@
  *  - RF24_CMD sees TRXOFF and RX for every retune;
  *  - the mixer and the FPGA io_ctrl (HiF front end) are the only other chips
  *    accessed; the FPGA SMI-control module (channel, direction, dual) is not.
- *  - before the cache knows RF_CLKO, the first retune writes it once (32 MHz).
+ *  - before the cache knows RF_CLKO, the first retune writes it once (32 MHz);
+ *    the same after a modem reset that followed the cached write.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "cariboulite_internal.h"
 #include "zf_log/zf_log.h"
+#include "at86rf215/at86rf215.h"
+void at86rf215_chip_reset_with_spi(at86rf215_st* dev);   // (not in at86rf215.h)
 #include "cariboulite_dual_modem.h"
 #include "caribou_smi/caribou_dual_core.h"
 
@@ -113,7 +116,7 @@ static void setup(void)
 static int g_fail = 0;
 #define CHECK(c, ...) do { if (!(c)) { g_fail++; printf("  FAIL: "); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
-static void run(const char *title, int clko_known)
+static void run(const char *title, int clko_known, int reset_after_write)
 {
     caribou_dual_core_st core;
     caribou_dual_hw_ops_st ops;
@@ -123,9 +126,11 @@ static void run(const char *title, int clko_known)
 
     setup();
     sys.ext_ref_clko_applied = clko_known ? (int)cariboulite_ext_ref_32mhz + 1 : 0;
+    // a modem reset after the cached write makes RF_CLKO unknown again
+    if (reset_after_write) at86rf215_chip_reset_with_spi(&sys.modem);
     cariboulite_dual_hw_ops(&sys, &ops);
     caribou_dual_core_init(&core, 1024, &ops);
-    spi_n = 0;
+    spi_n = 0;      // (the reset's own RF_RST write is not counted)
 
     int fails = 0;
     for (int s = 0; s < sweeps; s++)
@@ -173,7 +178,7 @@ static void run(const char *title, int clko_known)
     CHECK(rf09 == 0 && bbc == 0, "RF09/baseband access");
     CHECK(cmd_off >= retunes && cmd_rx == retunes, "RF24_CMD TRXOFF/RX per retune");
     CHECK(fpga_smi == 0, "FPGA SMI-control access");
-    if (clko_known) CHECK(common == 0, "common register access with RF_CLKO known");
+    if (clko_known && !reset_after_write) CHECK(common == 0, "common register access with RF_CLKO known");
     else CHECK(common == 1 && clko_w == 1, "exactly one RF_CLKO write when unknown");
     caribou_dual_core_free(&core);
 }
@@ -181,8 +186,9 @@ static void run(const char *title, int clko_known)
 int main(void)
 {
     zf_log_set_output_level(ZF_LOG_WARN);   // the tune path logs every step at DEBUG
-    run("RF_CLKO known (32 MHz from init)", 1);
-    run("RF_CLKO unknown", 0);
+    run("RF_CLKO known (32 MHz from init)", 1, 0);
+    run("RF_CLKO unknown", 0, 0);
+    run("RF_CLKO known, then a modem reset", 1, 1);
     printf("%s (%d failures)\n", g_fail ? "RESULT: FAIL" : "RESULT: PASS", g_fail);
     return g_fail ? 1 : 0;
 }

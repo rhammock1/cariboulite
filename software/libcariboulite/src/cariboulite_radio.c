@@ -73,7 +73,8 @@ int cariboulite_radio_dispose(cariboulite_radio_state_st* radio)
 int cariboulite_radio_ext_ref ( sys_st *sys, cariboulite_ext_ref_freq_en ref)
 {
     // RF_CLKO (common modem register) is written only when its value changes
-    bool clko_same = (sys->ext_ref_clko_applied == (int)ref + 1);
+    bool clko_same = (sys->ext_ref_clko_applied == (int)ref + 1) &&
+                     (sys->ext_ref_clko_reset_count == sys->modem.reset_count);
     switch(ref)
     {
         case cariboulite_ext_ref_26mhz:
@@ -95,6 +96,7 @@ int cariboulite_radio_ext_ref ( sys_st *sys, cariboulite_ext_ref_freq_en ref)
         break;
     }
     sys->ext_ref_clko_applied = (int)ref + 1;
+    sys->ext_ref_clko_reset_count = sys->modem.reset_count;
     return 0;
 }
 
