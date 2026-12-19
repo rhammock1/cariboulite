@@ -133,8 +133,10 @@ check_file cariboulite_test_app || tools=FAIL
 check_file cariboulite_util || tools=FAIL
 
 so="$(find "${lb}" -name libcariboulite.so -not -path '*/CMakeFiles/*' | head -1)"
+# (nm output is captured first: with pipefail, 'nm | grep -q' can fail on SIGPIPE)
+so_syms="$([ -n "$so" ] && nm -D --defined-only "$so" | awk '{print $NF}')"
 for sym in cariboulite_init cariboulite_radio_read_samples cariboulite_flush_pipeline; do
-    if [ -n "$so" ] && nm -D --defined-only "$so" | grep -qw "$sym"; then
+    if grep -qx "$sym" <<< "$so_syms"; then
         echo "nm -D libcariboulite.so: ${sym} exported"
     else
         echo "nm -D libcariboulite.so: ${sym} MISSING"; libs=FAIL
@@ -142,7 +144,8 @@ for sym in cariboulite_init cariboulite_radio_read_samples cariboulite_flush_pip
 done
 # The Soapy module flushes on activateStream() through caribou_smi_flush_fifo()
 # (statically linked from libcariboulite.a).
-if [ -n "$soapy" ] && nm "$soapy" | grep -qw caribou_smi_flush_fifo; then
+soapy_syms="$([ -n "$soapy" ] && nm "$soapy" | awk '{print $NF}')"
+if grep -qx caribou_smi_flush_fifo <<< "$soapy_syms"; then
     echo "Soapy module contains caribou_smi_flush_fifo"
 else
     echo "Soapy module: caribou_smi_flush_fifo MISSING"; libs=FAIL
