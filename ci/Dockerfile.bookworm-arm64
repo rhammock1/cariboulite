@@ -1,0 +1,35 @@
+# Older Raspberry Pi kernel header sets (Raspberry Pi OS bookworm, arm64), so
+# the driver's LINUX_VERSION_CODE guards are compiled on every branch:
+#   6.1  (< 6.4:  class_create(owner, name), int remove)
+#   6.6  (6.4 - 6.10: class_create(name), int remove)
+# These headers want bookworm's gcc-12, so they get their own image.
+# Kernel module builds only; see Dockerfile.trixie-arm64 for the full check.
+FROM debian:bookworm
+
+ARG KERNELS="6.1.0-rpi8-rpi-v8 6.6.74+rpt-rpi-v8"
+
+# Same verified key path as Dockerfile.trixie-arm64.
+ARG RPI_KEYRING_DEB=raspberrypi-archive-keyring_2025.1+rpt1_all.deb
+ARG RPI_KEYRING_SHA256=2e727149d7acb8cc7f604e66d0049161039c8aa1eaf1175e54f9e69d963d60e4
+ARG RPI_KEY_FPR=CF8A1AF502A2AA2D763BAE7E82B129927FA3303E
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl gpg \
+ && curl -fsSL -o /tmp/keyring.deb \
+      "https://archive.raspberrypi.com/debian/pool/main/r/raspberrypi-archive-keyring/${RPI_KEYRING_DEB}" \
+ && echo "${RPI_KEYRING_SHA256}  /tmp/keyring.deb" | sha256sum -c - \
+ && dpkg -i /tmp/keyring.deb && rm /tmp/keyring.deb \
+ && fpr="$(gpg --show-keys --with-colons /usr/share/keyrings/raspberrypi-archive-keyring.pgp | awk -F: '$1=="fpr"{print $10; exit}')" \
+ && echo "Raspberry Pi archive key fingerprint: ${fpr}" \
+ && test "${fpr}" = "${RPI_KEY_FPR}" \
+ && echo "deb [signed-by=/usr/share/keyrings/raspberrypi-archive-keyring.pgp] http://archive.raspberrypi.com/debian bookworm main" \
+      > /etc/apt/sources.list.d/raspi.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential bc flex bison libelf-dev libssl-dev kmod \
+      $(for k in ${KERNELS}; do echo "linux-headers-${k}"; done) \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src

@@ -2,16 +2,23 @@
 # Compile-check the CaribouLite SMI driver (every installed Raspberry Pi
 # arm64 kernel header set), its DKMS package and the userspace (libcariboulite,
 # the Soapy module and the tools) in a Raspberry Pi OS trixie-like container.
+# A second, bookworm-based container builds the module against older header
+# sets (6.1 and 6.6), so every LINUX_VERSION_CODE guard branch is compiled.
 #
 #   ci/compile-check.sh            # on the host: docker build + docker run
 #
 # Build args are passed through, e.g.
 #   EXTRA_KERNELS="6.18.50+rpt-rpi-v8 6.18.60+rpt-rpi-v8" ci/compile-check.sh
+#   OLD_KERNELS="6.1.0-rpi8-rpi-v8 6.6.74+rpt-rpi-v8" ci/compile-check.sh
+#   OLD_KERNELS="" ci/compile-check.sh        # skip the bookworm container
 #
 # Exit status is non-zero if anything fails to build.
 set -uo pipefail
 
 IMAGE="${IMAGE:-cariboulite-ci:trixie-arm64}"
+OLD_IMAGE="${OLD_IMAGE:-cariboulite-ci:bookworm-arm64}"
+OLD_KERNELS="${OLD_KERNELS-6.1.0-rpi8-rpi-v8 6.6.74+rpt-rpi-v8}"
+MODE="${CARIBOULITE_CI_MODE:-full}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # ------------------------------------------------------------------ host side
@@ -20,8 +27,24 @@ if [ "${CARIBOULITE_CI_IN_CONTAINER:-0}" != 1 ]; then
     build_args=()
     [ -n "${EXTRA_KERNELS:-}" ] && build_args+=(--build-arg "EXTRA_KERNELS=${EXTRA_KERNELS}")
     docker build ${build_args[@]+"${build_args[@]}"} -f "${REPO}/ci/Dockerfile.trixie-arm64" -t "${IMAGE}" "${REPO}/ci"
-    exec docker run --rm -e CARIBOULITE_CI_IN_CONTAINER=1 -v "${REPO}":/src -w /src "${IMAGE}" \
+    old_rc=0
+    if [ -n "${OLD_KERNELS}" ]; then
+        docker build --build-arg "KERNELS=${OLD_KERNELS}" \
+            -f "${REPO}/ci/Dockerfile.bookworm-arm64" -t "${OLD_IMAGE}" "${REPO}/ci"
+        set +e
+        docker run --rm -e CARIBOULITE_CI_IN_CONTAINER=1 -e CARIBOULITE_CI_MODE=modules \
+            -v "${REPO}":/src -w /src "${OLD_IMAGE}" bash /src/ci/compile-check.sh
+        old_rc=$?
+    fi
+    set +e
+    docker run --rm -e CARIBOULITE_CI_IN_CONTAINER=1 -v "${REPO}":/src -w /src "${IMAGE}" \
         bash /src/ci/compile-check.sh
+    rc=$?
+    if [ "${old_rc}" != 0 ]; then
+        echo "RESULT (older kernels, bookworm container): FAIL"
+        [ "${rc}" != 0 ] || rc=1
+    fi
+    exit "${rc}"
 fi
 
 # ------------------------------------------------------------- container side
@@ -65,6 +88,16 @@ for k in "${KERNELS[@]}"; do
     [ "$status" = OK ] || FAIL=1
     SUMMARY+=("$(printf '%-28s %-8s %s' "module ${k}" "$status" "${nwarn} warnings")")
 done
+
+if [ "${MODE}" = modules ]; then
+    section "warnings"
+    cat "${WARN_LOG}"
+    section "summary (older kernels)"
+    printf '%-28s %-8s %s\n' "check" "result" "notes"
+    printf '%s\n' "${SUMMARY[@]}"
+    if [ "$FAIL" = 0 ]; then echo "RESULT (older kernels): OK"; else echo "RESULT (older kernels): FAIL"; fi
+    exit "$FAIL"
+fi
 
 # 1b. the CMake driver build (used by driver/install.sh), newest headers -----
 section "CMake driver build (-DKERNEL_RELEASE=${NEWEST})"
