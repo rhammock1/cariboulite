@@ -14,7 +14,7 @@ stock one unless the process runs with `CARIBOULITE_FPGA=dual`.
 | gateware (`DUAL_RX` define) | `firmware/rx_dual_mux.v`, `top.v`, `smi_ctrl.v`, `lvds_rx.v`, `complex_fifo.v` |
 | build, timing, tests | `firmware/fpga-build.sh`, `timing-report.sh`, `Makefile`, `sim/` |
 | image | `firmware/top_dual.bin`, `software/libcariboulite/src/cariboulite_fpga_firmware_dual.h` |
-| driver | `smi_stream_rx_both` state, `SMI_STREAM_IOC_GET_RX_FIFO_LEN`, `SMI_STREAM_IOC_GET_VERSION` (driver 0.2.0, ioctl version 1.1) |
+| driver | `smi_stream_rx_both` state, `SMI_STREAM_IOC_GET_RX_FIFO_LEN`, `SMI_STREAM_IOC_GET_VERSION` (driver 0.2.0, ioctl version 1.2) |
 | library | `cariboulite_dual.h` (API), `caribou_smi/caribou_smi_demux.*`, `caribou_smi/caribou_dual_core.*` |
 | SoapySDR | `soapy_api/CaribouliteDual.*` (`mode=dual`, 2 RX channels) |
 | host tests | `software/libcariboulite/test/dual/` |
@@ -173,19 +173,31 @@ The FPGA FIFO (1024 words) only absorbs bursts: the simulation passes 4+4 at
 
 `make -C firmware/sim` (or `make sim`): verilator lint (rx_dual_mux clean under
 `-Wall`; 3 UNOPTFLAT warnings from upstream code in the elaborated top) and a
-45-run testbench matrix on the real `top` (yosys-elaborated RTL, because
+57-run testbench matrix on the real `top` (yosys-elaborated RTL, because
 iverilog cannot parse parts of the upstream RTL, plus the synthesized
 gate-level netlist): LVDS model at 64 MHz ±100 ppm against the 125 MHz system
-clock, word-grid offsets, SPI master, SMI reader at 16-40 MB/s, overflow
+clock, word-grid offsets, SPI master, SMI reader at 1-40 MB/s, overflow
 counter checks.
 
-Result: **45/45 PASS**. Dual mode: no junk, framing errors or wrong samples;
+Result: **57/57 PASS**. Dual mode: no junk, framing errors or wrong samples;
 nothing lost whenever the reader is fast enough; when it is not, the per-
 channel overflow counters match the losses. Off mode: the stock RTL (frozen in
 `sim/ref_stock`), the new RTL without `DUAL_RX`, the dual build with dual off,
 and the dual gate-level netlist produce bit-identical word streams, sync bit
 included (gate level from the 5th word; the first words differ only in the
-RTL start-up model).
+RTL start-up model). This holds with the RX FIFO overflowing too (`*-ovf`
+cases: a 1-2 MB/s reader against 2-4 MS/s, about 78% of the words lost).
+
+Off mode and FIFO-full gating: in off mode the lvds_rx instances gate their
+push with the FIFO-full flag exactly as in stock (`o_fifo_push <= ~full`, one
+clock before the write), and rx_dual_mux also masks its push with the current
+`full`. The extra mask never changes anything in off mode: `full` can only
+rise in the clock after a write, and off mode writes at most one word every
+16 LVDS clocks, so `full` cannot change from low to high between lvds_rx's
+sample and the write. The overflow cases above check this on the RTL and the
+netlist. (The testbench reader now stops with the test; before, it kept
+reading during the end-of-test register reads, which take longer on the dual
+build and made the read counts differ by the time spent there.)
 
 Not modelled: the real SMI timing on the Pi, the BCM2835 DMA, LVDS skew.
 
@@ -196,10 +208,23 @@ Not modelled: the real SMI timing on the Pi, the BCM2835 DMA, LVDS skew.
   states return `-EINVAL`.
 - `SMI_STREAM_IOC_GET_RX_FIFO_LEN` fills `struct smi_stream_rx_fifo_info`
   (kfifo length and size, DMA period size and count, the dmaengine residue of
-  the cyclic transfer as information, missed chunks, state). It takes the read
-  lock, so no read() is copying out of the kfifo while it samples.
-- `SMI_STREAM_IOC_GET_VERSION`: version 1.1 and feature bits; older drivers
-  return `-ENOTTY`, which the library reports as "driver too old".
+  the cyclic transfer, missed chunks, state) and `dma_pending`: the bytes the
+  DMA has written to the bounce buffer that are not in the kfifo yet, i.e.
+  completed periods whose callback has not run plus the partial period. From
+  the residue: `pos = BUF - residue`, `consumed = (read_chunk % 4) * chunk`,
+  `pending = (pos - consumed) mod BUF`, with `read_chunk` the callback's
+  period counter. Read order: counter, `smp_rmb`, kfifo length, `smp_rmb`,
+  residue; the callback does `smp_wmb` between its `kfifo_in` and the counter
+  increment. A pending period is therefore counted in the kfifo or in
+  `dma_pending` (possibly both, never neither); a period that completes after
+  the residue read is still in the FIFO terms of the bound. The ioctl takes
+  the read lock, so no read() is copying out of the kfifo while it samples.
+  `dma_pending_valid` is 0 when the residue is not available.
+- `SMI_STREAM_IOC_GET_VERSION`: version 1.2 and feature bits (1.2 added
+  `dma_pending`, feature bit `RX_DMA_PENDING`); older drivers return
+  `-ENOTTY`, which the library reports as "driver too old". With a 1.1 driver
+  the library zeroes the struct before the ioctl, so `dma_pending_valid` reads
+  0 and the 2-chunk fallback applies.
 
 ## 7. Library
 
@@ -226,16 +251,54 @@ while dual RX is active) runs under the demux lock:
    break-before-make front-end handling. No driver, FPGA channel or I/Q
    interface change;
 3. after the commands complete, snapshot the bound
-   `N = ceil((kfifo_len + reader_in_flight + dma_chunk + demux_residue) / 4)
+   `N = ceil((kfifo_len + reader_in_flight + dma_pending + demux_residue) / 4)
    + 1024 (FPGA FIFO) + 64 (SMI FIFO) + stale_margin_words`;
 4. drop every word of that channel among the next N words of the combined
    stream, then `settle_samples` more words of that channel.
 
 Counting combined words needs no assumption about the ratio of the two rates.
-The one-chunk term assumes the DMA callback runs within one DMA period
-(128 KiB). `reader_in_flight` is set before each read() and cleared under the
-lock after the feed, so a read that took bytes out of the kfifo before the
-snapshot is still counted. If the fifo ioctl fails, a full kfifo is assumed.
+`dma_pending` is the driver's exact figure (section 6). The SMI DMA is cyclic
+over 4 periods of 128 KiB and the driver moves a period into the kfifo in the
+period's completion callback, so a completed period can wait for its callback
+while the next one fills: up to about two chunks are in flight between the
+DMA and the kfifo. Without a driver figure (older driver, residue not
+available) the library uses 2 chunks, which holds as long as a callback runs
+within one period (32 ms at 1 MS/s combined, 8 ms at 4 MS/s) of its period's
+completion. If dmaengine ever coalesced two cyclic callbacks, the driver
+would lose a period (existing driver behaviour, counted as a missed chunk)
+and the fallback bound would be one chunk short; the exact figure stays
+correct. Hardware item: confirm on the Pi that `dma_pending` stays below 2
+chunks plus a few KiB under load.
+
+`reader_in_flight` is set before each read() and cleared under the lock after
+the feed, so a read that took bytes out of the kfifo before the snapshot is
+still counted. If the fifo ioctl fails, a full kfifo and 2 chunks are
+assumed. `stale_margin_words` defaults to 0: with the exact figure every term
+is an upper bound already (the simulation shows a bound 8 words short leaks,
+section 8).
+
+**settle_samples** (default 256, per retune, of the retuned channel; 0
+disables it). The PLLs are locked before RX is commanded, so what remains
+after the stale window is the receiver settling: the AGC averages 32 samples
+per update (the library's AGCC setting) and needs several updates after a
+step, so 8 x 32 = 256 is the default. This is an estimate to confirm on
+hardware (it is 64 us at 4 MS/s, 128 us at 2 MS/s). Callers with their own
+requirement (aerie) pass it per retune; with AGC off, a smaller value is
+reasonable.
+
+**SPI traffic of a HiF retune.** `cariboulite_radio_tune_only()` on the full
+board writes the RF24 channel registers and RF24_CMD, the RFFC5072 mixer
+(calibration, LO, lock readback) and the FPGA io_ctrl front-end mode. It also
+calls `cariboulite_radio_ext_ref()`, which writes RF_CLKO (0x0007), a common
+modem register. RF_CLKO only sets the CLKO pin (frequency and drive), which
+is the mixer's reference; RF09 does not use it. The library now remembers the
+value it last wrote and skips the write when it is unchanged, and in dual mode
+the 2.4 GHz bypass region keeps CLKO at 32 MHz instead of switching it off
+(`cariboulite_radio_find_best_ref_freq()` always returns 32 MHz). So after the
+first retune following init no HiF retune touches a common register; the
+first one writes RF_CLKO once, with the value it already has after init
+(32 MHz), which is harmless to RF09. `test_dual_tune` checks this on the real
+code path (section 8).
 
 Statistics, per channel: words, delivered, dropped by retunes (total, and
 "last_drop" for the latest retune with `drop_active`), retunes, ring
@@ -243,22 +306,26 @@ overflows, FPGA overflows. Global: framing errors, resyncs, skipped bytes,
 missed driver chunks. Tag errors are undetectable (every bit 0 value is a
 valid tag), and a framing error cannot be attributed to a channel.
 
-**What a retune costs.** The window is mostly fixed bytes (one DMA period
-plus what sits in the kfifo), so its duration shrinks as the combined rate
-grows. From the host sweep simulation (HiF retuned every 20 ms for 10 s):
+**What a retune costs.** The window is mostly bytes in flight (the DMA
+periods not yet delivered plus what sits in the kfifo), so its duration
+shrinks as the combined rate grows. From the host sweep simulation (HiF
+retuned every 20 ms for 10 s, callbacks up to one period late, 25% of the
+retunes taking no time, settle 200 samples):
 
-| S1G + HiF | mean window | HiF samples kept at a 20 ms dwell |
-|---|---|---|
-| 2 + 2 Msps | 41k words, 10.3 ms | 44% |
-| 1 + 1 Msps | 37k words, 18.6 ms | 3-6% |
-| 4/3 + 2/3 Msps | 38k words, 19 ms | 4-6% |
-| 2 + 0.5 Msps | 37-43k words, 15-17 ms | 13-24% |
-| 2 + 2 Msps, 100 ms dwell | - | 89% |
+| S1G + HiF | window, exact DMA figure (mean / max) | HiF kept, 20 ms dwell | window, 2-chunk fallback (mean / max) | HiF kept |
+|---|---|---|---|---|
+| 4 + 4 Msps | 48k / 88k words, 6.0 / 11.0 ms | 66% | 85k / 132k words, 10.7 / 16.5 ms | 43-44% |
+| 2 + 2 Msps | 41k / 77k words, 10.2 / 19.2 ms | 45-46% | 76k / 132k words, 19 / 33 ms | 9% |
+| 2 + 0.5 Msps | 38-39k / 72k words, 15.5 / 28.6 ms | 23-24% | 73k / 132k words, 29 / 53 ms | 0.5% |
+| 1 + 1 Msps | 37k / 70k words, 18.7 / 35 ms | 15-16% | 72k / 99k words, 36 / 50 ms | 0% |
+| 4/3 + 2/3 Msps | 37-38k / 71k words, 18.7 / 35.5 ms | 14-16% | 71-72k / 128k words, 36 / 64 ms | 0% |
+| 2 + 2 Msps, 100 ms dwell | - | 89% | - | 80% |
 
 S1G lost no samples in any run, and no pre-retune or unsettled HiF sample got
-through. A HiF dwell has to be longer than the window to yield samples; the
-DMA residue (now reported by the driver) could tighten the one-chunk term
-once its semantics are checked on hardware.
+through. A HiF dwell has to be longer than the window to yield samples. The
+previous bound counted one chunk for the DMA; with callback latency modelled
+it is short by up to a chunk, and these windows are larger than the
+previously published ones for the same reason.
 
 ## 8. Tests
 
@@ -268,14 +335,29 @@ once its semantics are checked on hardware.
   - decode: matches the stock decode for every corner value;
   - split/alignment: random chunking down to 1 byte, a byte slip and a corrupt
     word;
-  - bound arithmetic and the fallback when the fifo query fails;
-  - SPI log: a HiF retune through the real `at86rf215_radio.c` writes only
-    RF24 registers (RF24_CMD TRXOFF and RX), with no RF09 or common access;
-  - negative control: an understated bound must leak, which shows the sweep
-    test can detect leaks;
-  - sweep: 5 rate pairs × 3 seeds, 500 retunes each, with randomised DMA
-    residue up to one chunk, FPGA FIFO fill, reader sizes, retune duration
-    (S1G keeps streaming during it) and retunes in the middle of a read.
-    Results: zero S1G gaps, zero leaks;
+  - bound arithmetic: exact DMA figure, the 2-chunk fallback, and the fifo
+    query failure;
+  - modem state mapping: HiF TRXOFF/RX go to RF24_CMD only, S1G to RF09_CMD;
+  - `test_dual_tune`: the real retune path (`cariboulite_dual_hw_ops` ->
+    `caribou_dual_core_retune` -> `cariboulite_radio_tune_only` ->
+    at86rf215 / rffc507x / caribou_fpga) with only `io_utils_spi_transmit`
+    stubbed (a register model of the modem: STATE follows CMD, PLL reports
+    lock; the mixer and FPGA read 0xFF). 3 sweeps over 8 HiF frequencies in
+    all three conversion regions on the full board. Per retune: RF24_CMD
+    TRXOFF and RX; no RF09, baseband or FPGA SMI-control access. With RF_CLKO
+    at its init value: no common register access at all (420 SPI
+    transactions: RF24 192, mixer 180, FPGA io_ctrl 48). With RF_CLKO
+    unknown: exactly one RF_CLKO write (32 MHz);
+  - pipeline model (sweep): chunk-aligned DMA periods, each callback up to
+    one period late (so two completed periods can wait, observed up to 2.03
+    chunks pending), FIFO fill at its 1088-word maximum a quarter of the
+    time, random reader sizes, retunes in the middle of a read, 25% zero-time
+    retunes (no S1G-only gap to hide an error);
+  - negative control: zero-time retunes, exact figure, bound 8 words short
+    (SMI FIFO 56 instead of 64): 307 unsettled HiF words detected; the
+    correct bound and the 2-chunk fallback: none;
+  - sweep: 5 rate pairs x 3 seeds with the exact figure and x 2 seeds with
+    the fallback, 500 retunes each. Results: zero S1G gaps, zero leaks, zero
+    unsettled;
   - `dual_demux_file --selftest`: demux of a file capture; the same tool
     splits a real capture into two CS16 files.
