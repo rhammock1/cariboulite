@@ -1,0 +1,169 @@
+#!/bin/bash
+# Compile-check the CaribouLite SMI driver (every installed Raspberry Pi
+# arm64 kernel header set), its DKMS package and the userspace (libcariboulite,
+# the Soapy module and the tools) in a Raspberry Pi OS trixie-like container.
+#
+#   ci/compile-check.sh            # on the host: docker build + docker run
+#
+# Build args are passed through, e.g.
+#   EXTRA_KERNELS="6.18.50+rpt-rpi-v8 6.18.60+rpt-rpi-v8" ci/compile-check.sh
+#
+# Exit status is non-zero if anything fails to build.
+set -uo pipefail
+
+IMAGE="${IMAGE:-cariboulite-ci:trixie-arm64}"
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# ------------------------------------------------------------------ host side
+if [ "${CARIBOULITE_CI_IN_CONTAINER:-0}" != 1 ]; then
+    set -e
+    build_args=()
+    [ -n "${EXTRA_KERNELS:-}" ] && build_args+=(--build-arg "EXTRA_KERNELS=${EXTRA_KERNELS}")
+    docker build ${build_args[@]+"${build_args[@]}"} -f "${REPO}/ci/Dockerfile.trixie-arm64" -t "${IMAGE}" "${REPO}/ci"
+    exec docker run --rm -e CARIBOULITE_CI_IN_CONTAINER=1 -v "${REPO}":/src -w /src "${IMAGE}" \
+        bash /src/ci/compile-check.sh
+fi
+
+# ------------------------------------------------------------- container side
+SRC=/src
+WORK="$(mktemp -d)"
+FAIL=0
+SUMMARY=()
+WARN_LOG="${WORK}/warnings.txt"
+: > "${WARN_LOG}"
+
+section() { printf '\n==== %s ====\n' "$*"; }
+
+# 1. kernel module against every rpi-v8 header set ---------------------------
+KERNELS=()
+for d in /usr/src/linux-headers-*-rpi-v8; do
+    [ -d "$d" ] && KERNELS+=("${d#/usr/src/linux-headers-}")
+done
+if [ ${#KERNELS[@]} -eq 0 ]; then
+    echo "no /usr/src/linux-headers-*-rpi-v8 found" >&2
+    exit 1
+fi
+mapfile -t KERNELS < <(printf '%s\n' "${KERNELS[@]}" | sort -V)
+NEWEST="${KERNELS[-1]}"
+
+for k in "${KERNELS[@]}"; do
+    section "smi_stream_dev.ko for ${k}"
+    b="${WORK}/driver-${k}"
+    mkdir -p "$b"
+    cp "${SRC}"/driver/{Kbuild,Makefile,smi_stream_dev.c,smi_stream_dev.h,bcm2835_smi.h} "$b/"
+    status=FAIL
+    if make -C "$b" KDIR="/usr/src/linux-headers-${k}" modules 2>&1 | tee "$b/build.log"; then
+        vm="$(modinfo -F vermagic "$b/smi_stream_dev.ko" 2>/dev/null || true)"
+        echo "vermagic: ${vm}"
+        case "$vm" in
+            "${k} "*) status=OK ;;
+            *) echo "vermagic does not start with ${k}" ;;
+        esac
+    fi
+    nwarn="$(grep -c 'warning:' "$b/build.log" || true)"
+    grep 'warning:' "$b/build.log" | sed "s|^|[${k}] |" >> "${WARN_LOG}" || true
+    [ "$status" = OK ] || FAIL=1
+    SUMMARY+=("$(printf '%-28s %-8s %s' "module ${k}" "$status" "${nwarn} warnings")")
+done
+
+# 1b. the CMake driver build (used by driver/install.sh), newest headers -----
+section "CMake driver build (-DKERNEL_RELEASE=${NEWEST})"
+cb="${WORK}/driver-cmake"
+mkdir -p "${cb}/src"
+cp "${SRC}"/driver/{CMakeLists.txt,smi_stream_dev.c,smi_stream_dev.h,bcm2835_smi.h} "${cb}/src/"
+status=FAIL
+if cmake -S "${cb}/src" -B "${cb}/build" -DKERNEL_RELEASE="${NEWEST}" \
+   && make -C "${cb}/build" \
+   && [ "$(modinfo -F vermagic "${cb}/build/smi_stream_dev.ko" | cut -d' ' -f1)" = "${NEWEST}" ]; then
+    status=OK
+fi
+[ "$status" = OK ] || FAIL=1
+SUMMARY+=("$(printf '%-28s %-8s %s' "cmake driver ${NEWEST}" "$status" "")")
+
+# 2. DKMS build against the newest headers (twice, to check idempotency) ------
+section "DKMS build for ${NEWEST}"
+status=OK
+for pass in 1 2; do
+    echo "-- dkms-install.sh --build-only, pass ${pass}"
+    if ! bash "${SRC}/driver/dkms-install.sh" --build-only -k "${NEWEST}"; then
+        status=FAIL
+        find /var/lib/dkms -name make.log -exec cat {} \; 2>/dev/null | tail -40
+        break
+    fi
+done
+if [ "$status" = OK ]; then
+    ko="$(find "/var/lib/dkms/cariboulite-smi" -path "*${NEWEST}*" -name 'smi_stream_dev.ko*' | head -1)"
+    echo "dkms built: ${ko}"
+    [ -n "$ko" ] || status=FAIL
+    dkms status -m cariboulite-smi
+fi
+[ "$status" = OK ] || FAIL=1
+SUMMARY+=("$(printf '%-28s %-8s %s' "dkms ${NEWEST}" "$status" "")")
+
+# 3+4. libcariboulite (static + shared), Soapy module, tools -----------------
+section "libcariboulite + Soapy module + tools"
+# Build from a copy so the bind-mounted tree stays clean.
+lsrc="${WORK}/libsrc"
+mkdir -p "${lsrc}"
+cp -a "${SRC}/software/libcariboulite" "${lsrc}/"
+if [ ! -f "${lsrc}/libcariboulite/src/iir/CMakeLists.txt" ]; then
+    echo "software/libcariboulite/src/iir is empty: run 'git submodule update --init --recursive'" >&2
+fi
+lb="${WORK}/libbuild"
+status=FAIL
+if cmake -S "${lsrc}/libcariboulite" -B "${lb}" 2>&1 | tee "${WORK}/cmake.log" \
+   && make -C "${lb}" -j"$(nproc)" 2>&1 | tee "${WORK}/lib.log"; then
+    status=OK
+fi
+grep 'warning:' "${WORK}/lib.log" 2>/dev/null | sed 's|^|[userspace] |' >> "${WARN_LOG}" || true
+uwarn="$(grep -c 'warning:' "${WORK}/lib.log" 2>/dev/null || true)"
+
+check_file() {
+    local f
+    f="$(find "${lb}" -name "$1" -not -path '*/CMakeFiles/*' | head -1)"
+    if [ -n "$f" ]; then echo "found $1: ${f#"${lb}"/}"; else echo "MISSING $1"; return 1; fi
+}
+libs=OK
+check_file libcariboulite.a || libs=FAIL
+check_file libcariboulite.so || libs=FAIL
+soapy="$(find "${lb}" -name '*SoapyCariboulite*.so' -not -path '*/CMakeFiles/*' | head -1)"
+if [ -n "$soapy" ]; then echo "found Soapy module: ${soapy#"${lb}"/}"; else echo "MISSING Soapy module"; libs=FAIL; fi
+tools=OK
+check_file cariboulite_test_app || tools=FAIL
+check_file cariboulite_util || tools=FAIL
+
+so="$(find "${lb}" -name libcariboulite.so -not -path '*/CMakeFiles/*' | head -1)"
+for sym in cariboulite_init cariboulite_radio_read_samples cariboulite_flush_pipeline; do
+    if [ -n "$so" ] && nm -D --defined-only "$so" | grep -qw "$sym"; then
+        echo "nm -D libcariboulite.so: ${sym} exported"
+    else
+        echo "nm -D libcariboulite.so: ${sym} MISSING"; libs=FAIL
+    fi
+done
+# The Soapy module flushes on activateStream() through caribou_smi_flush_fifo()
+# (statically linked from libcariboulite.a).
+if [ -n "$soapy" ] && nm "$soapy" | grep -qw caribou_smi_flush_fifo; then
+    echo "Soapy module contains caribou_smi_flush_fifo"
+else
+    echo "Soapy module: caribou_smi_flush_fifo MISSING"; libs=FAIL
+fi
+[ "$status" = OK ] && [ "$libs" = OK ] && [ "$tools" = OK ] || FAIL=1
+SUMMARY+=("$(printf '%-28s %-8s %s' "libcariboulite + Soapy" "$([ "$status" = OK ] && [ "$libs" = OK ] && echo OK || echo FAIL)" "${uwarn} warnings")")
+SUMMARY+=("$(printf '%-28s %-8s %s' "test_app + util" "$tools" "")")
+
+# 5. shell scripts -------------------------------------------------------------
+section "install scripts (bash -n, shellcheck: informational)"
+for s in install.sh driver/install.sh driver/dkms-install.sh ci/compile-check.sh; do
+    if bash -n "${SRC}/${s}"; then sn=OK; else sn=FAIL; FAIL=1; fi
+    nsc="$(cd "${SRC}" && shellcheck -f gcc "${s}" 2>/dev/null | wc -l)"
+    SUMMARY+=("$(printf '%-28s %-8s %s' "bash -n ${s}" "$sn" "${nsc} shellcheck findings")")
+done
+
+# summary ----------------------------------------------------------------------
+section "warnings"
+cat "${WARN_LOG}"
+section "summary"
+printf '%-28s %-8s %s\n' "check" "result" "notes"
+printf '%s\n' "${SUMMARY[@]}"
+if [ "$FAIL" = 0 ]; then echo "RESULT: OK"; else echo "RESULT: FAIL"; fi
+exit "$FAIL"

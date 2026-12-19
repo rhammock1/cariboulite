@@ -1,0 +1,41 @@
+# Compile-check environment for the CaribouLite SMI driver and userspace,
+# matching Raspberry Pi OS trixie (arm64). Native on arm64 hosts
+# (Apple Silicon, GitHub ubuntu-24.04-arm); no emulation needed.
+FROM debian:trixie
+
+# Extra pinned kernel header sets, space separated, e.g. "6.18.60+rpt-rpi-v8".
+# The newest set always comes from the linux-headers-rpi-v8 metapackage.
+ARG EXTRA_KERNELS="6.18.60+rpt-rpi-v8"
+
+# Raspberry Pi archive key, installed from the archive's own keyring package.
+# (The loose raspberrypi.gpg.key file still carries a SHA-1 self-signature,
+# which trixie's apt/sqv rejects since 2026-02-01; the 2025.1 keyring package
+# carries the same key re-certified with a modern hash.)
+# Verified twice: the .deb must match the pinned SHA-256, and the key inside
+# must have the pinned primary fingerprint (Raspberry Pi Archive Signing Key).
+ARG RPI_KEYRING_DEB=raspberrypi-archive-keyring_2025.1+rpt1_all.deb
+ARG RPI_KEYRING_SHA256=2e727149d7acb8cc7f604e66d0049161039c8aa1eaf1175e54f9e69d963d60e4
+ARG RPI_KEY_FPR=CF8A1AF502A2AA2D763BAE7E82B129927FA3303E
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl gpg \
+ && curl -fsSL -o /tmp/keyring.deb \
+      "https://archive.raspberrypi.com/debian/pool/main/r/raspberrypi-archive-keyring/${RPI_KEYRING_DEB}" \
+ && echo "${RPI_KEYRING_SHA256}  /tmp/keyring.deb" | sha256sum -c - \
+ && dpkg -i /tmp/keyring.deb && rm /tmp/keyring.deb \
+ && fpr="$(gpg --show-keys --with-colons /usr/share/keyrings/raspberrypi-archive-keyring.pgp | awk -F: '$1=="fpr"{print $10; exit}')" \
+ && echo "Raspberry Pi archive key fingerprint: ${fpr}" \
+ && test "${fpr}" = "${RPI_KEY_FPR}" \
+ && echo "deb [signed-by=/usr/share/keyrings/raspberrypi-archive-keyring.pgp] http://archive.raspberrypi.com/debian trixie main" \
+      > /etc/apt/sources.list.d/raspi.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential cmake git pkg-config bc flex bison libelf-dev libssl-dev \
+      kmod dkms libsoapysdr-dev soapysdr-tools libzmq3-dev shellcheck file \
+      linux-headers-rpi-v8 \
+      $(for k in ${EXTRA_KERNELS}; do echo "linux-headers-${k}"; done) \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
