@@ -22,7 +22,12 @@ install() {
     printf "${GREEN}Installation started...${NC}\n"
     printf "\n[  1  ] ${GREEN}Updating kernel headers and needed software${NC}\n"
     sudo apt-get update
-    sudo apt-get -y install raspberrypi-kernel-headers module-assistant pkg-config libncurses5-dev cmake git
+    local krel=$(uname -r)
+    case "${krel}" in
+        *+rpt-*) sudo apt-get -y install "linux-headers-${krel##*+rpt-}" ;; # raspberry pi os (bookworm / trixie)
+        *) sudo apt-get -y install raspberrypi-kernel-headers ;; # older raspbian
+    esac
+    sudo apt-get -y install module-assistant pkg-config libncurses-dev cmake git
 
     printf "\n[  2  ] ${GREEN}Compiling module${NC}\n"
     if [ -d "$BUILD_DIR" ]; then

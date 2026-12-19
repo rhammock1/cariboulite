@@ -26,10 +26,16 @@ git submodule update
 ## --------------------------------------------------------------------
 printf "\n[  2  ] ${GREEN}Updating system and installing dependencies...${NC}\n"
 sudo apt-get update
-sudo apt-get -y install raspberrypi-kernel-headers # raspbian
+# Raspberry Pi OS (bookworm / trixie): the headers metapackage of the running
+# kernel flavour, e.g. 6.18.65+rpt-rpi-v8 -> linux-headers-rpi-v8
+KERNEL_RELEASE=$(uname -r)
+case "${KERNEL_RELEASE}" in
+    *+rpt-*) sudo apt-get -y install "linux-headers-${KERNEL_RELEASE##*+rpt-}" ;; # raspberry pi os
+    *) sudo apt-get -y install raspberrypi-kernel-headers ;; # older raspbian
+esac
 sudo apt-get -y install linux-headers-raspi # ubuntu
-sudo apt-get -y install module-assistant pkg-config libncurses5-dev cmake git libzmq3-dev
-sudo apt-get -y install swig avahi-daemon libavahi-client-dev python3-distutils libpython3-dev
+sudo apt-get -y install module-assistant pkg-config libncurses-dev cmake git libzmq3-dev dkms
+sudo apt-get -y install swig avahi-daemon libavahi-client-dev libpython3-dev
 
 # In ubuntu we need to grant access to gpiomem
 if grep -iq "NAME=\"Ubuntu\"" /etc/os-release; then
@@ -123,11 +129,19 @@ kernel_memory=$(grep "MemAvailable:" /proc/meminfo | awk '{print $2}')
 kernel_memory_mb=$((kernel_memory / 1024))
 printf "${CYAN}   Detected memory ${kernel_memory_mb} MB...${NC}\n"
 if (( kernel_memory_mb > 512 )); then
-  printf "${CYAN}   Installing with Fifo size multiplier of 6xMTU...${NC}\n"
-  ./install.sh install 6 2 3
+  FIFO_MTU_MULT=6
 else
-  printf "${CYAN}   Installing with Fifo size multiplier of 2xMTU...${NC}\n"
-  ./install.sh install 2 2 3
+  FIFO_MTU_MULT=2
+fi
+printf "${CYAN}   Installing with Fifo size multiplier of ${FIFO_MTU_MULT}xMTU...${NC}\n"
+printf "   Install the SMI driver with DKMS (rebuilt automatically on kernel upgrades)? [Y/n]: "
+read -s -n1
+if [ "$REPLY" == "n" ] || [ "$REPLY" == "N" ]; then
+  printf "N\n"
+  ./install.sh install ${FIFO_MTU_MULT} 2 3
+else
+  printf "Y\n"
+  sudo ./dkms-install.sh ${FIFO_MTU_MULT} 2 3
 fi
 cd ..
 
@@ -142,9 +156,10 @@ sudo ldconfig
 ## --------------------------------------------------------------------
 ## Configuration File - RPI /boot/config.txt
 ## --------------------------------------------------------------------
-CONFIG_TXT_PATH="/boot/config.txt"
 if [ -f "/boot/firmware/config.txt" ]; then
 	CONFIG_TXT_PATH="/boot/firmware/config.txt"
+else
+	CONFIG_TXT_PATH="/boot/config.txt"
 fi
 if grep -iq "NAME=\"Ubuntu\"" /etc/os-release; then
 	CONFIG_TXT_PATH="/boot/firmware/config.txt"
