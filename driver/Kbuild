@@ -1,0 +1,2 @@
+# Kbuild file for the CaribouLite SMI stream driver.
+obj-m := smi_stream_dev.o

@@ -6,12 +6,15 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 # Module info
 add_definitions(-D__KERNEL__ -DMODULE)
 
-# Find the kernel release
-execute_process(
-        COMMAND uname -r
-        OUTPUT_VARIABLE KERNEL_RELEASE
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-)
+# Find the kernel release (override with -DKERNEL_RELEASE=<ver>)
+set(KERNEL_RELEASE "" CACHE STRING "Kernel release to build against (default: uname -r)")
+if(NOT KERNEL_RELEASE)
+    execute_process(
+            COMMAND uname -r
+            OUTPUT_VARIABLE KERNEL_RELEASE
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+endif()
 
 # Find the headers
 find_path(
