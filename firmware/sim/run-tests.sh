@@ -8,7 +8,8 @@
 #               subset on the post-synthesis netlist (dual-gl)
 #   off mode:   ref (frozen stock RTL) vs stock (default build) vs dual build
 #               with dual off (RTL and gate level), S from the PMOD inputs:
-#               the word streams, S included, must be identical
+#               the word streams, S included, must be identical; including
+#               slow-reader cases (*-ovf) where the RX FIFO overflows
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 OUT=out
@@ -38,7 +39,9 @@ tests+=("gl-dual-4+4-16MBs dual-gl +dual=1 +div09=1 +div24=1 +mbps=16 +ppm=100 +
 # --- off mode: same stimulus on every model
 offcases=("c0-4 +chan=0 +div09=1 +div24=1 +mbps=24" "c1-4 +chan=1 +div09=1 +div24=1 +mbps=24"
           "c0-2 +chan=0 +div09=2 +div24=1 +mbps=24" "c1-2 +chan=1 +div09=1 +div24=2 +mbps=24"
-          "c1-4-16MBs +chan=1 +div09=1 +div24=1 +mbps=16")
+          "c1-4-16MBs +chan=1 +div09=1 +div24=1 +mbps=16"
+          "c0-4-ovf +chan=0 +div09=1 +div24=1 +mbps=2" "c1-4-ovf +chan=1 +div09=1 +div24=1 +mbps=2"
+          "c1-2-ovf +chan=1 +div09=1 +div24=2 +mbps=1")
 for c in "${offcases[@]}"; do
     name="${c%% *}"; args="${c#* }"
     for m in ref stock dual dual-gl; do

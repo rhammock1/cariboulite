@@ -242,6 +242,10 @@ module tb;
   initial begin
     wait (run_smi);
     forever begin
+      // the reader stops with run_smi: the read count must not depend on how
+      // long the end-of-test SPI accesses take (the dual build reads more
+      // registers there)
+      if (!run_smi) wait (run_smi);
       if (!smi_read_req) begin
         @(posedge smi_read_req);
         #(byte_ps);
