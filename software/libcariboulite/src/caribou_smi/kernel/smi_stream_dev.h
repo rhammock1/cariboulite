@@ -70,7 +70,39 @@ typedef enum
     smi_stream_rx_channel_0 = 1,
     smi_stream_rx_channel_1 = 2,
     smi_stream_tx_channel = 3,
+    // dual-RX gateware (firmware DUAL_RX): both RX channels interleaved in one
+    // stream, tagged per word in bit 0. Same SMI address as rx_channel_0; the
+    // FPGA selects dual mode over SPI, not over the SMI address lines.
+    smi_stream_rx_both = 4,
+    smi_stream_state_max,
 } smi_stream_state_en;
+
+// SMI_STREAM_IOC_GET_VERSION: (major << 16) | minor. Feature bits below are
+// present from the given version on. Drivers older than 1.1 do not know the
+// ioctl and return -ENOTTY.
+#define SMI_STREAM_DRIVER_VERSION              ((1 << 16) | 1)
+#define SMI_STREAM_DRIVER_FEAT_RX_BOTH         (1 << 0)
+#define SMI_STREAM_DRIVER_FEAT_RX_FIFO_LEN     (1 << 1)
+
+struct smi_stream_version
+{
+	uint32_t version;           // SMI_STREAM_DRIVER_VERSION
+	uint32_t features;          // SMI_STREAM_DRIVER_FEAT_*
+};
+
+// SMI_STREAM_IOC_GET_RX_FIFO_LEN: RX data that has been taken off the SMI bus
+// but not yet read by user space. Every count is in bytes.
+struct smi_stream_rx_fifo_info
+{
+	uint32_t kfifo_len;         // bytes in the rx kfifo, ready to read()
+	uint32_t kfifo_size;        // capacity of the rx kfifo
+	uint32_t dma_chunk;         // bytes per DMA period (one kfifo_in per callback)
+	uint32_t dma_periods;       // periods in the cyclic DMA buffer
+	uint32_t dma_residue;       // dmaengine residue of the cyclic transfer (informational)
+	uint32_t dma_residue_valid; // 1 if dma_residue came from dmaengine_tx_status
+	uint32_t missed_chunks;     // chunks dropped because the kfifo was full (since start)
+	uint32_t state;             // smi_stream_state_en
+};
 
 #ifdef __KERNEL__
 struct bcm2835_smi_instance {
@@ -106,6 +138,8 @@ struct bcm2835_smi_instance {
 #define SMI_STREAM_IOC_GET_ADDR_DIR_OFFSET 	    _IO(BCM2835_SMI_IOC_MAGIC,(BCM2835_SMI_IOC_MAX+8))
 #define SMI_STREAM_IOC_GET_ADDR_CH_OFFSET 	    _IO(BCM2835_SMI_IOC_MAGIC,(BCM2835_SMI_IOC_MAX+9))
 #define SMI_STREAM_IOC_FLUSH_FIFO 	            _IO(BCM2835_SMI_IOC_MAGIC,(BCM2835_SMI_IOC_MAX+10))
+#define SMI_STREAM_IOC_GET_VERSION 	            _IO(BCM2835_SMI_IOC_MAGIC,(BCM2835_SMI_IOC_MAX+11))
+#define SMI_STREAM_IOC_GET_RX_FIFO_LEN 	        _IO(BCM2835_SMI_IOC_MAGIC,(BCM2835_SMI_IOC_MAX+12))
 
 
 #endif /* _SMI_STREAM_DEV_H_ */
