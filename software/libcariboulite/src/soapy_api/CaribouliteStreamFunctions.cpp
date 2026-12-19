@@ -191,6 +191,16 @@ int Cariboulite::activateStream(SoapySDR::Stream *stream,
     stream->activateStream(1);
     int ret = cariboulite_radio_activate_channel(radio, stream->getInnerStreamType(), true);
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    // Drop samples queued before this activation (e.g. from before a retune).
+    // This is what cariboulite_flush_pipeline() does, but that function acts
+    // on the library's own static sys_st (set up by cariboulite_init()), while
+    // the Soapy session runs on SoapyCaribouliteSession::sys, so flush the SMI
+    // device of the session this radio belongs to.
+    if (caribou_smi_flush_fifo(&radio->sys->smi) != 0)
+    {
+        SoapySDR_logf(SOAPY_SDR_WARNING, "activateStream: flushing the SMI fifo failed");
+    }
     return ret;
 }
 
