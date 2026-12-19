@@ -387,12 +387,18 @@ int hat_fill_in(hat_st *hat)
 	strcpy(VENDOR_PSTR_POINT(vinf), hat->product_name);
 
 	// read 128 random bits from /dev/urandom
+	// (read into a local array: serial_1..serial_4 are four separate fields,
+	// so a 16-byte read through &serial_1 trips -Wstringop-overflow)
+	uint32_t random_serial[4] = {0};
 	int random_file = open("/dev/urandom", O_RDONLY);
-    void* temp_serial_loc = (void*)&vinf->serial_1;
-	ssize_t result = read(random_file, temp_serial_loc, 16);
+	ssize_t result = read(random_file, random_serial, sizeof(random_serial));
 	close(random_file);
+	vinf->serial_1 = random_serial[0];
+	vinf->serial_2 = random_serial[1];
+	vinf->serial_3 = random_serial[2];
+	vinf->serial_4 = random_serial[3];
 
-	if (result <= 0)
+	if (result != (ssize_t)sizeof(random_serial))
 	{
 		printf("Unable to read from /dev/urandom to set up UUID");
 		return -1;
