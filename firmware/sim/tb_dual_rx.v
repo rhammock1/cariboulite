@@ -307,6 +307,17 @@ module tb;
     // wait for all data words, then drain
     wait (gen09 >= n09 + HEAD + TAIL && gen24 >= n24 + HEAD + TAIL);
     #300000000;
+    // keep reading until the FIFO is empty: no word read during a window of
+    // 50 us + 8 byte times (a slow reader takes ms to drain a full FIFO, and
+    // the words behind an overflow are the ones worth comparing)
+    begin : drain
+      integer last_nread;
+      last_nread = -1;
+      while (nread != last_nread) begin
+        last_nread = nread;
+        #(50000000 + 8 * byte_ps);
+      end
+    end
     run_smi = 0;
     #2000000;
 
@@ -326,9 +337,9 @@ module tb;
     if (dual || chan == 0) in_mbps_x10 = in_mbps_x10 + 160 / div09;
     if (dual || chan == 1) in_mbps_x10 = in_mbps_x10 + 160 / div24;
 
-    $display("TB SUMMARY ver=%0d dual=%0d chan=%0d rates(S1G/HiF MS/s)=%0d/%0d mbps=%0d ppm=%0d offset=%0d sent09=%0d sent24=%0d got09=%0d got24=%0d lost09=%0d lost24=%0d ovf09=%0d ovf24=%0d junk=%0d framing=%0d badsig=%0d read=%0d",
+    $display("TB SUMMARY ver=%0d dual=%0d chan=%0d rates(S1G/HiF MS/s)=%0d/%0d mbps=%0d ppm=%0d offset=%0d sent09=%0d sent24=%0d got09=%0d got24=%0d lost09=%0d lost24=%0d ovf09=%0d ovf24=%0d junk=%0d framing=%0d badsig=%0d read=%0d gaps09=%0d gaps24=%0d",
              r_ver, dual, chan, 4 / div09, 4 / div24, mbps, ppm, offset, n09, n24, got09, got24,
-             n09 - got09, n24 - got24, ovf09, ovf24, junk, framing, badsig, nread);
+             n09 - got09, n24 - got24, ovf09, ovf24, junk, framing, badsig, nread, missed09, missed24);
 
     if (framing != 0) begin $display("TB FAIL: framing errors"); fail = 1; end
     if (badsig != 0) begin $display("TB FAIL: corrupted or mislabelled words"); fail = 1; end
@@ -369,9 +380,11 @@ module tb;
     $finish;
   end
 
-  // watchdog
+  // watchdog: 2 ms plus twice the time a slow reader needs to drain a full
+  // FIFO (1024 words + trailing words)
   initial begin
-    #2000000000;
+    #1;
+    #(2000000000.0 + 2.0 * 1100 * 4 * byte_ps * 1000.0);
     $display("TB FAIL: watchdog");
     $finish;
   end

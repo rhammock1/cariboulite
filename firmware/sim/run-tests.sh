@@ -9,7 +9,9 @@
 #   off mode:   ref (frozen stock RTL) vs stock (default build) vs dual build
 #               with dual off (RTL and gate level), S from the PMOD inputs:
 #               the word streams, S included, must be identical; including
-#               slow-reader cases (*-ovf) where the RX FIFO overflows
+#               slow-reader cases (*-ovf) where the RX FIFO overflows; the
+#               reader drains the FIFO, and each *-ovf stream must contain a
+#               counter gap (words from behind an overflow are compared)
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 OUT=out
@@ -41,7 +43,7 @@ offcases=("c0-4 +chan=0 +div09=1 +div24=1 +mbps=24" "c1-4 +chan=1 +div09=1 +div2
           "c0-2 +chan=0 +div09=2 +div24=1 +mbps=24" "c1-2 +chan=1 +div09=1 +div24=2 +mbps=24"
           "c1-4-16MBs +chan=1 +div09=1 +div24=1 +mbps=16"
           "c0-4-ovf +chan=0 +div09=1 +div24=1 +mbps=2" "c1-4-ovf +chan=1 +div09=1 +div24=1 +mbps=2"
-          "c1-2-ovf +chan=1 +div09=1 +div24=2 +mbps=1")
+          "c1-2-ovf +chan=1 +div09=1 +div24=2 +mbps=1 +n=3000")
 for c in "${offcases[@]}"; do
     name="${c%% *}"; args="${c#* }"
     for m in ref stock dual dual-gl; do
@@ -51,7 +53,9 @@ done
 
 run_one() {
     local name="$1" model="$2"; shift 2
-    vvp -n "out/${model}.vvp" +n="${N}" "$@" > "out/runs/${name}.log" 2>&1
+    # case arguments first: $value$plusargs takes the first match, so a case
+    # may override +n
+    vvp -n "out/${model}.vvp" "$@" +n="${N}" > "out/runs/${name}.log" 2>&1
 }
 export -f run_one
 export N
@@ -85,7 +89,19 @@ fail=0
         log="out/runs/${name}.log"
         if grep -q "TB PASS" "$log"; then res=PASS; else res=FAIL; fail=1; fi
         sum="$(grep 'TB SUMMARY' "$log" | sed -E 's/TB SUMMARY //; s/ ver=[0-9x]+//')"
+        # an overflow case must compare words from behind an overflow: the
+        # received stream needs at least one counter gap
+        why=""
+        case "$name" in
+            off-*-ovf-*)
+                g09="$(sed -nE 's/.* gaps09=([0-9]+).*/\1/p' <<< "$sum")"
+                g24="$(sed -nE 's/.* gaps24=([0-9]+).*/\1/p' <<< "$sum")"
+                if [ $(( ${g09:-0} + ${g24:-0} )) -eq 0 ]; then
+                    res=FAIL; fail=1; why="no counter gap: no word from behind an overflow was compared"
+                fi ;;
+        esac
         printf '%-28s %s  %s\n' "$name" "$res" "$sum"
+        [ -n "$why" ] && echo "    $why"
         [ "$res" = FAIL ] && grep 'TB FAIL' "$log" | sed 's/^/    /'
     done
     echo

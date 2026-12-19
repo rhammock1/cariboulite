@@ -176,8 +176,8 @@ The FPGA FIFO (1024 words) only absorbs bursts: the simulation passes 4+4 at
 57-run testbench matrix on the real `top` (yosys-elaborated RTL, because
 iverilog cannot parse parts of the upstream RTL, plus the synthesized
 gate-level netlist): LVDS model at 64 MHz ±100 ppm against the 125 MHz system
-clock, word-grid offsets, SPI master, SMI reader at 1-40 MB/s, overflow
-counter checks.
+clock, word-grid offsets, SPI master, SMI reader at 1-40 MB/s (it drains
+the FIFO before the test ends), overflow counter checks.
 
 Result: **57/57 PASS**. Dual mode: no junk, framing errors or wrong samples;
 nothing lost whenever the reader is fast enough; when it is not, the per-
@@ -185,8 +185,14 @@ channel overflow counters match the losses. Off mode: the stock RTL (frozen in
 `sim/ref_stock`), the new RTL without `DUAL_RX`, the dual build with dual off,
 and the dual gate-level netlist produce bit-identical word streams, sync bit
 included (gate level from the 5th word; the first words differ only in the
-RTL start-up model). This holds with the RX FIFO overflowing too (`*-ovf`
-cases: a 1-2 MB/s reader against 2-4 MS/s, about 78% of the words lost).
+RTL start-up model). This holds with the RX FIFO overflowing too (`*-ovf` cases: a 1-2 MB/s
+reader against 2-4 MS/s, 1500 words, about 20% lost). The reader drains the
+FIFO before the test ends, so each `*-ovf` stream (1207 data words) runs past
+the overflow: 42 words were written while the FIFO toggled between full and
+not full (one free slot at a time), each following a counter gap (291
+missing words in all). run-tests.sh fails an `*-ovf` case without a counter
+gap. Those 42 post-overflow words are identical in ref, stock, dual and
+dual-gl too.
 
 Off mode and FIFO-full gating: in off mode the lvds_rx instances gate their
 push with the FIFO-full flag exactly as in stock (`o_fifo_push <= ~full`, one
@@ -194,10 +200,10 @@ clock before the write), and rx_dual_mux also masks its push with the current
 `full`. The extra mask never changes anything in off mode: `full` can only
 rise in the clock after a write, and off mode writes at most one word every
 16 LVDS clocks, so `full` cannot change from low to high between lvds_rx's
-sample and the write. The overflow cases above check this on the RTL and the
-netlist. (The testbench reader now stops with the test; before, it kept
-reading during the end-of-test register reads, which take longer on the dual
-build and made the read counts differ by the time spent there.)
+sample and the write. The overflow cases above check exactly this regime (every post-overflow write
+happens in the clock after `full` falls) on the RTL and the netlist. (The
+testbench reader stops before the end-of-test register reads, which take
+longer on the dual build; reading through them made the read counts differ.)
 
 Not modelled: the real SMI timing on the Pi, the BCM2835 DMA, LVDS skew.
 
@@ -219,7 +225,11 @@ Not modelled: the real SMI timing on the Pi, the BCM2835 DMA, LVDS skew.
   `dma_pending` (possibly both, never neither); a period that completes after
   the residue read is still in the FIFO terms of the bound. The ioctl takes
   the read lock, so no read() is copying out of the kfifo while it samples.
-  `dma_pending_valid` is 0 when the residue is not available.
+  `dma_pending_valid` is 0 when the residue is not available. The figure is
+  taken modulo the 4-period buffer, so it aliases if the callback lags the
+  DMA by 4 or more periods (then the DMA has overwritten undelivered data
+  anyway, and the driver's missed-chunk path applies); at a lag below 4
+  periods it is exact.
 - `SMI_STREAM_IOC_GET_VERSION`: version 1.2 and feature bits (1.2 added
   `dma_pending`, feature bit `RX_DMA_PENDING`); older drivers return
   `-ENOTTY`, which the library reports as "driver too old". With a 1.1 driver
@@ -292,7 +302,9 @@ board writes the RF24 channel registers and RF24_CMD, the RFFC5072 mixer
 calls `cariboulite_radio_ext_ref()`, which writes RF_CLKO (0x0007), a common
 modem register. RF_CLKO only sets the CLKO pin (frequency and drive), which
 is the mixer's reference; RF09 does not use it. The library now remembers the
-value it last wrote and skips the write when it is unchanged, and in dual mode
+value it last wrote and skips the write when it is unchanged (a modem reset
+through `at86rf215_reset()` or `at86rf215_chip_reset_with_spi()` after that
+write makes it unknown again: the modem struct counts resets), and in dual mode
 the 2.4 GHz bypass region keeps CLKO at 32 MHz instead of switching it off
 (`cariboulite_radio_find_best_ref_freq()` always returns 32 MHz). So after the
 first retune following init no HiF retune touches a common register; the
