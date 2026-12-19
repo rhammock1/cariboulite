@@ -226,6 +226,11 @@ static int set_state(smi_stream_state_en new_state)
     if (inst == NULL) return 0;
     dev_info(inst->dev, "Set STREAMING_STATUS = %d, cur_addr = %d", new_state, new_address);
     
+    // Lock order: read_lock -> write_lock -> state_lock.
+    // The fifo mutexes may sleep, so they are taken before the state spinlock,
+    // never inside it. The read / write file ops take only their own mutex.
+    mutex_lock(&inst->read_lock);
+    mutex_lock(&inst->write_lock);
     spin_lock(&inst->state_lock);
     
     // in any case if we want to change the state
@@ -235,10 +240,13 @@ static int set_state(smi_stream_state_en new_state)
         // stop the transter
         transfer_thread_stop(inst);
 
+        // the rx dma producer is stopped: drop all stale rx samples
+        kfifo_reset(&inst->rx_fifo);
+
         if(smi_is_active(inst->smi_inst))
         {
-            spin_unlock(&inst->state_lock);
-            return -EAGAIN;
+            ret = -EAGAIN;
+            goto out;
         }
         
         // update the state from current state
@@ -251,9 +259,12 @@ static int set_state(smi_stream_state_en new_state)
     // else if the state is the same, do nothing
     else
     {
-        spin_unlock(&inst->state_lock);
+        // the rx dma may still be running: drop stale samples from the
+        // consumer side only (same as the read(fd, NULL, 0) flush)
+        kfifo_reset_out(&inst->rx_fifo);
         dev_info(inst->dev, "State is the same as before");
-        return 0;
+        ret = 0;
+        goto out;
     }
     
     // Only if the new state is not idle (rx0, rx1 ot tx) setup a new transfer
@@ -263,23 +274,17 @@ static int set_state(smi_stream_state_en new_state)
 
         if (new_state == smi_stream_tx_channel)
         {
-            // remove all data inside the tx_fifo
-            if (mutex_lock_interruptible(&inst->write_lock))
-            {
-                return -EINTR;
-            }
+            // remove all data inside the tx_fifo (write_lock is held)
             kfifo_reset(&inst->tx_fifo);
-            mutex_unlock(&inst->write_lock);
             
             inst->writeable = true;
             wake_up_interruptible(&inst->poll_event);
             
             //ret = transfer_thread_init(inst, DMA_MEM_TO_DEV, stream_smi_write_dma_callback);
             mb();
-            spin_unlock(&inst->state_lock);
             
             // return the success
-            return ret;
+            goto out;
         }
         else
         {
@@ -300,7 +305,10 @@ static int set_state(smi_stream_state_en new_state)
     }
     mb();
     
+out:
     spin_unlock(&inst->state_lock);
+    mutex_unlock(&inst->write_lock);
+    mutex_unlock(&inst->read_lock);
     
     // return the success
     return ret;
