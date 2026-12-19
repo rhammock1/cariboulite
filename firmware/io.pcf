@@ -25,10 +25,18 @@
 # For the iCE40 (iCE40LP1K-QN84)
 
 
-#set_frequency i_glob_clock 			    125
-set_frequency w_clock_sys 			        64
+# Clock targets (MHz). i_glob_clock is U25, an SG-8018CG 125.0000M oscillator on
+# pin A29 (hardware/rev2 schematic sheet 4 and BOM), and w_clock_sys is
+# i_glob_clock / 2 from a toggle flip-flop (top.v r_counter): 62.5 MHz, not 64.
+# lvds_clock_buf is the AT86RF215 RXCLK, 64 MHz DDR (AT86RF215 datasheet 4.5.1).
+# The SMI write strobe clock net is the derived smi_ctrl_ins.swe_and_reset
+# (i_rst_b & i_smi_swe_srw); a constraint on i_smi_swe_srw alone does not
+# reach it, so it is constrained by name as well.
+set_frequency i_glob_clock 			        125
+set_frequency w_clock_sys 			        62.5
 set_frequency smi_ctrl_ins.soe_and_reset 	16
 set_frequency i_smi_swe_srw 			    16
+set_frequency smi_ctrl_ins.swe_and_reset 	16
 set_frequency lvds_clock_buf 			    64
 set_frequency i_sck 				        5
 

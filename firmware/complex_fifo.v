@@ -85,6 +85,23 @@ module complex_fifo #(
 		wr_addr_gray_rd_r <= wr_addr_gray_rd;
 	end
 
+`ifdef DUAL_RX
+	// Same function as the block below. The two candidate next values are kept
+	// as separate nets, so synthesis makes rd_en_i the last LUT in front of
+	// empty_o. In the TX FIFO, rd_en_i comes from a posedge register and
+	// empty_o is clocked on the negedge (a half-cycle path); without the cut,
+	// abc9 sometimes maps rd_en_i at the start of a 4-LUT cone
+	// (firmware/docs/dual-rx.md, timing).
+	(* keep *) wire w_empty_if_read = (gray_conv(rd_addr + 1) == wr_addr_gray_rd_r);
+	(* keep *) wire w_empty_if_idle = empty_o & (gray_conv(rd_addr) == wr_addr_gray_rd_r);
+	always @(posedge rd_clk_i/* or negedge rd_rst_b_i*/) begin
+		if (rd_rst_b_i == 1'b0) begin
+			empty_o <= 1'b1;
+		end else begin
+			empty_o <= rd_en_i ? w_empty_if_read : w_empty_if_idle;
+		end
+	end
+`else
 	always @(posedge rd_clk_i/* or negedge rd_rst_b_i*/) begin
 		if (rd_rst_b_i == 1'b0) begin
 			empty_o <= 1'b1;
@@ -94,6 +111,7 @@ module complex_fifo #(
 			empty_o <= empty_o & (gray_conv(rd_addr) == wr_addr_gray_rd_r);
 		end
 	end
+`endif
 
 	always @(posedge rd_clk_i) begin
 		if (rd_en_i) begin

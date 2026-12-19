@@ -1,0 +1,10 @@
+# Gateware build and simulation environment for the CaribouLite iCE40 design:
+# yosys + nextpnr-ice40 + icestorm (icepack, icetime) + iverilog + verilator,
+# all from Debian trixie. Native on arm64 hosts.
+FROM debian:trixie
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      yosys nextpnr-ice40 fpga-icestorm fpga-icestorm-chipdb iverilog verilator make gcc libc6-dev python3 \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
