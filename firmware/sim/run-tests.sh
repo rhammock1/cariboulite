@@ -10,7 +10,7 @@
 #               with dual off (RTL and gate level), S from the PMOD inputs:
 #               the word streams, S included, must be identical
 set -uo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")"
+cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 OUT=out
 N="${TB_WORDS:-1500}"
 JOBS="${TB_JOBS:-$(nproc 2>/dev/null || echo 4)}"
@@ -103,5 +103,7 @@ fail=0
     done
     echo
     if [ "$fail" = 0 ]; then echo "RESULT: PASS"; else echo "RESULT: FAIL"; fi
+    # this block runs in a subshell (pipeline): pass the result out as its status
+    exit "$fail"
 } | tee "$OUT/results.txt"
-exit "$fail"
+exit "${PIPESTATUS[0]}"
