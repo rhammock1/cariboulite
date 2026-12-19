@@ -106,7 +106,7 @@ struct bcm2835_smi_dev_instance
     smi_stream_state_en state;
     struct mutex read_lock;
     struct mutex write_lock;
-    spinlock_t state_lock;
+    struct mutex state_lock;
     wait_queue_head_t poll_event;
     uint32_t current_read_chunk;
     uint32_t counter_missed;
@@ -226,12 +226,16 @@ static int set_state(smi_stream_state_en new_state)
     if (inst == NULL) return 0;
     dev_info(inst->dev, "Set STREAMING_STATUS = %d, cur_addr = %d", new_state, new_address);
     
-    // Lock order: read_lock -> write_lock -> state_lock.
-    // The fifo mutexes may sleep, so they are taken before the state spinlock,
-    // never inside it. The read / write file ops take only their own mutex.
+    // Lock order (all in process context):
+    //   read_lock (mutex) -> write_lock (mutex) -> state_lock (mutex)
+    //     -> smi_inst->transaction_lock (spinlock, bcm2835_smi)
+    // transaction_lock is only held around short register / DMA-prep
+    // sections in transfer_thread_init() / transfer_thread_stop(), and
+    // nothing that can sleep runs under it. The read / write file ops take
+    // only their own mutex; only set_state() takes state_lock.
     mutex_lock(&inst->read_lock);
     mutex_lock(&inst->write_lock);
-    spin_lock(&inst->state_lock);
+    mutex_lock(&inst->state_lock);
     
     // in any case if we want to change the state
     // then stop the current transfer and update the new state.
@@ -306,7 +310,7 @@ static int set_state(smi_stream_state_en new_state)
     mb();
     
 out:
-    spin_unlock(&inst->state_lock);
+    mutex_unlock(&inst->state_lock);
     mutex_unlock(&inst->write_lock);
     mutex_unlock(&inst->read_lock);
     
@@ -784,8 +788,11 @@ void transfer_thread_stop(struct bcm2835_smi_dev_instance *inst)
     //dev_info(inst->dev, "Reader state became idle, terminating dma %u %u", (inst->address_changed) ,errors);
     print_smil_registers_ext("thread stop 0");
     spin_lock(&inst->smi_inst->transaction_lock);
-    dmaengine_terminate_sync(inst->smi_inst->dma_chan);
+    dmaengine_terminate_async(inst->smi_inst->dma_chan);
     spin_unlock(&inst->smi_inst->transaction_lock);
+    // wait for the terminated transfer and its callbacks outside the
+    // spinlock: dmaengine_synchronize() may sleep
+    dmaengine_synchronize(inst->smi_inst->dma_chan);
     
     //dev_info(inst->dev, "Reader state became idle, terminating smi transaction");
     smi_disable_sync(inst->smi_inst);
@@ -1104,7 +1111,7 @@ static int smi_stream_dev_probe(struct platform_device *pdev)
     inst->writer_waiting_sema = false;
     mutex_init(&inst->read_lock);
     mutex_init(&inst->write_lock);
-    spin_lock_init(&inst->state_lock);
+    mutex_init(&inst->state_lock);
         
     dev_info(inst->dev, "initialised");
     return 0;
