@@ -202,6 +202,14 @@ int caribou_fpga_get_smi_ctrl_fifo_status (caribou_fpga_st* dev, caribou_fpga_sm
 int caribou_fpga_set_smi_channel (caribou_fpga_st* dev, caribou_fpga_smi_channel_en channel);
 int caribou_fpga_set_smi_ctrl_data_direction (caribou_fpga_st* dev, uint8_t dir);
 
+// Dual-RX gateware (firmware DUAL_RX, smi_ctrl module version 2)
+#define CARIBOU_FPGA_SMI_CTRL_VER_STOCK     1
+#define CARIBOU_FPGA_SMI_CTRL_VER_DUAL      2
+int caribou_fpga_set_smi_dual (caribou_fpga_st* dev, bool enable);
+int caribou_fpga_get_smi_dual (caribou_fpga_st* dev, bool *enable);
+// 16-bit wrapping counters of words lost because the RX FIFO was full
+int caribou_fpga_get_smi_ovf_counters (caribou_fpga_st* dev, uint16_t *ovf_09, uint16_t *ovf_24);
+
 #ifdef __cplusplus
 }
 #endif

@@ -495,6 +495,11 @@ int cariboulite_radio_get_rand_val(cariboulite_radio_state_st* radio, uint8_t *r
  * @return "0" = didn't lock during the period or "1" - locked successfully
  */
 bool cariboulite_radio_wait_modem_lock(cariboulite_radio_state_st* radio, int retries);
+
+/**
+ * @brief Set the modem state of this radio's transceiver (RFn_CMD) only
+ */
+int cariboulite_radio_set_modem_state(cariboulite_radio_state_st* radio, cariboulite_radio_state_cmd_en state);
 bool cariboulite_radio_wait_mixer_lock(cariboulite_radio_state_st* radio, int retries);
 
 /**
@@ -515,6 +520,17 @@ bool cariboulite_radio_wait_mixer_lock(cariboulite_radio_state_st* radio, int re
 int cariboulite_radio_set_frequency(cariboulite_radio_state_st* radio, 
 									bool break_before_make,
 									double *freq);
+
+/**
+ * @brief Program the channel's frequency (modem, mixer, RF front end) without
+ *        re-activating the channel: no SMI driver state, FPGA channel or I/Q
+ *        interface change. On failure the channel is left as it is (not
+ *        deactivated). Used by the dual-RX retune; most callers want
+ *        cariboulite_radio_set_frequency.
+ */
+int cariboulite_radio_tune_only(cariboulite_radio_state_st* radio,
+                                bool break_before_make,
+                                double *freq);
 
 /**
  * @brief Get current actual frequency

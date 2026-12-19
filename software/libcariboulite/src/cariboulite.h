@@ -16,6 +16,7 @@ extern "C" {
 
 #include <signal.h>
 #include "cariboulite_radio.h"
+#include "cariboulite_dual.h"
 
 /**
  * @brief library version

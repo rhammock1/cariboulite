@@ -15,6 +15,8 @@
 #include "cariboulite_setup.h"
 #include "cariboulite_events.h"
 #include "cariboulite_fpga_firmware.h"
+#include "cariboulite_fpga_firmware_dual.h"
+#include "cariboulite_dual.h"
 
 
 // Global system object for signals
@@ -260,7 +262,28 @@ int cariboulite_configure_fpga (sys_st* sys, cariboulite_firmware_source_en src,
 		break;
 
 		case cariboulite_firmware_source_blob:
-			ret = caribou_fpga_program_to_fpga(&sys->fpga, cariboulite_firmware, sizeof(cariboulite_firmware), sys->force_fpga_reprogramming);
+		{
+			// CARIBOULITE_FPGA=dual selects the dual-RX gateware; anything
+			// else (or unset) keeps the stock image. A loaded image of the
+			// other kind is replaced even without force_fpga_reprogramming.
+			const char* img_env = getenv("CARIBOULITE_FPGA");
+			bool want_dual = (img_env != NULL && strcmp(img_env, "dual") == 0);
+			bool force = sys->force_fpga_reprogramming;
+			caribou_fpga_get_status(&sys->fpga, NULL);
+			if (!force && sys->fpga.status == caribou_fpga_status_operational)
+			{
+				bool is_dual = (sys->fpga.versions.smi_ctrl_mod_ver == CARIBOU_FPGA_SMI_CTRL_VER_DUAL);
+				if (is_dual != want_dual)
+				{
+					ZF_LOGI("FPGA holds the %s image, loading the %s image", is_dual ? "dual" : "stock", want_dual ? "dual" : "stock");
+					force = true;
+				}
+			}
+			if (want_dual)
+				ret = caribou_fpga_program_to_fpga(&sys->fpga, cariboulite_firmware_dual, sizeof(cariboulite_firmware_dual), force);
+			else
+				ret = caribou_fpga_program_to_fpga(&sys->fpga, cariboulite_firmware, sizeof(cariboulite_firmware), force);
+		}
 		break;
 
 		default:
@@ -743,6 +766,7 @@ void cariboulite_release_driver(sys_st *sys)
     ZF_LOGD("driver being released");
 	if (sys->system_status != sys_status_unintialized)
 	{
+		cariboulite_dual_deactivate_sys(sys);
 		//caribou_fpga_set_io_ctrl_mode (&sys->fpga, false, ...);
 		cariboulite_release_submodules(sys);
 		cariboulite_release_io (sys);

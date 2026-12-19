@@ -105,6 +105,12 @@ void caribou_smi_setup_ios(caribou_smi_st* dev);
 void caribou_smi_set_sample_rate(caribou_smi_st* dev, uint32_t sample_rate);
 int caribou_smi_flush_fifo(caribou_smi_st* dev);
 
+// dual-RX support (driver 1.1+): -1 with errno ENOTTY on older drivers
+int caribou_smi_get_driver_version(caribou_smi_st* dev, struct smi_stream_version* ver);
+int caribou_smi_get_rx_fifo_info(caribou_smi_st* dev, struct smi_stream_rx_fifo_info* info);
+// raw byte read with poll timeout: >0 bytes, 0 timeout, <0 error
+int caribou_smi_read_raw(caribou_smi_st* dev, uint8_t* buffer, size_t len, uint32_t timeout_ms);
+
 #ifdef __cplusplus
 }
 #endif

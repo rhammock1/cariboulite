@@ -105,6 +105,9 @@ typedef struct sys_st_t
 	int fpga_config_res_state;
 	// Initialization
 	sys_status_en system_status;
+
+	// Dual-RX runtime (cariboulite_dual.c); NULL unless dual RX is active
+	struct cariboulite_dual_st_t* dual;
 } sys_st;
 
 #ifdef __cplusplus

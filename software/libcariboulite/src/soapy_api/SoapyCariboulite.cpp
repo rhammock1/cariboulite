@@ -3,6 +3,7 @@
 #include <sstream>
 #include <iostream>
 #include "Cariboulite.hpp"
+#include "CaribouliteDual.hpp"
 
 
 /***********************************************************************
@@ -67,7 +68,38 @@ SoapySDR::KwargsList findCariboulite(const SoapySDR::Kwargs &args)
 
                 results.push_back(soapyInfo);
             }
+
+            // the dual-RX device (both channels in one device), offered when
+            // the dual gateware is requested: CARIBOULITE_FPGA=dual or mode=dual
+            const char* img_env = getenv("CARIBOULITE_FPGA");
+            bool dual_requested = (img_env && !strcmp(img_env, "dual")) ||
+                                  (args.count("mode") && args.at("mode") == "dual");
+            if (dual_requested)
+            {
+                SoapySDR::Kwargs soapyInfo;
+                std::stringstream serialstr;
+                serialstr << std::hex << (board_info.numeric_serial_number << 1) << "-dual";
+                soapyInfo["device_id"] = std::to_string(devId);
+                soapyInfo["label"] = std::string("CaribouLite Dual RX[") + serialstr.str() + "]";
+                soapyInfo["serial"] = serialstr.str();
+                soapyInfo["name"] = board_info.product_name;
+                soapyInfo["vendor"] = board_info.product_vendor;
+                soapyInfo["uuid"] = board_info.product_uuid;
+                soapyInfo["version"] = board_info.product_version;
+                soapyInfo["channel"] = "Dual";
+                soapyInfo["mode"] = "dual";
+                devId++;
+                results.push_back(soapyInfo);
+            }
         }
+    }
+
+    // mode=dual: only the dual device
+    if (args.count("mode") && args.at("mode") == "dual")
+    {
+        std::vector<SoapySDR::Kwargs> dualOnly;
+        for (auto &r : results) if (r.count("mode") && r.at("mode") == "dual") dualOnly.push_back(r);
+        return dualOnly;
     }
    
 	// no filterring specified, return all results
@@ -111,6 +143,11 @@ SoapySDR::KwargsList findCariboulite(const SoapySDR::Kwargs &args)
  **********************************************************************/
 SoapySDR::Device *makeCariboulite(const SoapySDR::Kwargs &args)
 {
+    if ((args.count("mode") && args.at("mode") == "dual") ||
+        (args.count("channel") && args.at("channel") == "Dual"))
+    {
+        return new CaribouliteDual(args);
+    }
     return new Cariboulite(args);
 }
 

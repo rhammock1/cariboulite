@@ -17,6 +17,7 @@
 #include "cariboulite_radio.h"
 #include "cariboulite_events.h"
 #include "cariboulite_setup.h"
+#include "cariboulite_dual.h"
 
 
 #define GET_MODEM_CH(rad_ch)	((rad_ch)==cariboulite_channel_s1g ? at86rf215_rf_channel_900mhz : at86rf215_rf_channel_2400mhz)
@@ -835,7 +836,7 @@ cariboulite_ext_ref_freq_en cariboulite_radio_find_best_ref_freq(double f)
 #define FREQ_IN_ISM_24G_RANGE(f)  ((f)>=CARIBOULITE_2G4_MIN&&(f)<=CARIBOULITE_2G4_MAX)
 
 //=========================================================================
-int cariboulite_radio_set_frequency(cariboulite_radio_state_st* radio, 
+int cariboulite_radio_tune_only(cariboulite_radio_state_st* radio, 
 									bool break_before_make,
 									double *freq)
 {
@@ -872,7 +873,7 @@ int cariboulite_radio_set_frequency(cariboulite_radio_state_st* radio,
         else
         {
             ZF_LOGE("Unsupported frequency for the ISM S1G channel - %.2f Hz, deactivating channel", f_rf);
-            cariboulite_radio_activate_channel(radio, radio->channel_direction, false);
+            // (set_frequency deactivates the channel on failure)
             return -1;
         }
     }
@@ -903,7 +904,7 @@ int cariboulite_radio_set_frequency(cariboulite_radio_state_st* radio,
         else
         {
             ZF_LOGE("Unsupported frequency for the ISM HiF channel - %.2f Hz, deactivating channel", f_rf);
-            cariboulite_radio_activate_channel(radio, radio->channel_direction, false);
+            // (set_frequency deactivates the channel on failure)
             return -1;
         }
 	}
@@ -989,7 +990,7 @@ int cariboulite_radio_set_frequency(cariboulite_radio_state_st* radio,
         else
         {
             ZF_LOGE("Unsupported frequency for 6GHz channel - %.2f Hz, deactivating channel", f_rf);
-            cariboulite_radio_activate_channel(radio, radio->channel_direction, false);
+            // (set_frequency deactivates the channel on failure)
             return -1;
         }
 
@@ -1032,7 +1033,7 @@ int cariboulite_radio_set_frequency(cariboulite_radio_state_st* radio,
         {
             if (!radio->lo_pll_locked) ZF_LOGE("PLL MIXER failed to lock LO frequency (%.2f Hz), deactivating", lo_act_freq);
             if (!radio->modem_pll_locked) ZF_LOGE("PLL MODEM failed to lock IF frequency (%.2f Hz), deactivating", modem_act_freq);
-            cariboulite_radio_activate_channel(radio, radio->channel_direction, false);
+            // (set_frequency deactivates the channel on failure)
             return -1;
         }
 
@@ -1048,6 +1049,26 @@ int cariboulite_radio_set_frequency(cariboulite_radio_state_st* radio,
     ZF_LOGD("Frequency setting CH: %d, Wanted: %.2f Hz, Set: %.2f Hz (MOD: %.2f, MIX: %.2f)", 
                     radio->type, f_rf, act_freq, modem_act_freq, lo_act_freq);
     
+    return 0;
+}
+
+//=========================================================================
+int cariboulite_radio_set_frequency(cariboulite_radio_state_st* radio, 
+									bool break_before_make,
+									double *freq)
+{
+    // dual RX: retune this channel only; the other channel keeps streaming
+    if (radio->sys->dual)
+    {
+        return cariboulite_dual_retune_sys(radio->sys, radio->type, freq, -1, NULL);
+    }
+
+    if (cariboulite_radio_tune_only(radio, break_before_make, freq) != 0)
+    {
+        cariboulite_radio_activate_channel(radio, radio->channel_direction, false);
+        return -1;
+    }
+
     // reactivate the channel if it was active before the frequency change request was issued
     return cariboulite_radio_activate_channel(radio, radio->channel_direction, radio->active);
 }
@@ -1068,6 +1089,14 @@ int cariboulite_radio_activate_channel(cariboulite_radio_state_st* radio,
                                         bool activate)
 {  
     int ret = 0;
+
+    // dual RX owns both channels, the driver state and the FPGA mode
+    if (radio->sys->dual)
+    {
+        ZF_LOGE("dual RX is active: use cariboulite_dual_deactivate() before activating a single channel");
+        return -1;
+    }
+
     radio->channel_direction = dir;
     radio->active = activate;
     
@@ -1261,6 +1290,14 @@ int cariboulite_radio_read_samples(cariboulite_radio_state_st* radio,
                             size_t length)
 {
     int ret = 0;
+
+    // dual RX: this channel's demuxed ring (no sync metadata in dual mode)
+    if (radio->sys->dual)
+    {
+        ret = cariboulite_dual_read_sys(radio->sys, radio->type, buffer, length, -1);
+        if (ret > 0 && metadata) memset(metadata, 0, (size_t)ret * sizeof(cariboulite_sample_meta));
+        return ret;
+    }
       
     // CaribouSMI read   
     ret = caribou_smi_read( &radio->sys->smi, 

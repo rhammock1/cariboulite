@@ -15,7 +15,7 @@ add_compile_options(-Wall -Wextra -Wno-unused-variable -Wno-missing-braces)
 # ------------------------------------
 # MAIN - Source files for main library
 # ------------------------------------
-set(SOURCES_LIB src/cariboulite.c src/cariboulite_setup.c src/cariboulite_events.c src/cariboulite_radio.c)
+set(SOURCES_LIB src/cariboulite.c src/cariboulite_setup.c src/cariboulite_events.c src/cariboulite_radio.c src/cariboulite_dual.c src/cariboulite_dual_modem.c)
 set(TARGET_LINK_LIBS    datatypes
                         production_utils
                         caribou_fpga
@@ -48,12 +48,12 @@ add_subdirectory(src/iir EXCLUDE_FROM_ALL)
 # Create the library cariboulite
 add_library(cariboulite STATIC ${SOURCES_LIB} ${SOURCES_CPP_LIB})
 target_link_libraries(cariboulite PRIVATE ${TARGET_LINK_LIBS})                                                                  
-set_target_properties(cariboulite PROPERTIES PUBLIC_HEADER "src/cariboulite.h;src/cariboulite_radio.h;src/CaribouLite.hpp")
+set_target_properties(cariboulite PROPERTIES PUBLIC_HEADER "src/cariboulite.h;src/cariboulite_radio.h;src/cariboulite_dual.h;src/CaribouLite.hpp")
 set_target_properties(cariboulite PROPERTIES OUTPUT_NAME cariboulite)
 
 add_library(cariboulite_shared SHARED ${SOURCES_LIB} ${SOURCES_CPP_LIB})
 target_link_libraries(cariboulite_shared PRIVATE ${TARGET_LINK_LIBS})                                                                  
-set_target_properties(cariboulite_shared PROPERTIES PUBLIC_HEADER "src/cariboulite.h;src/cariboulite_radio.h;src/CaribouLite.hpp")
+set_target_properties(cariboulite_shared PROPERTIES PUBLIC_HEADER "src/cariboulite.h;src/cariboulite_radio.h;src/cariboulite_dual.h;src/CaribouLite.hpp")
 set_property(TARGET cariboulite_shared PROPERTY POSITION_INDEPENDENT_CODE 1)
 set_target_properties(cariboulite_shared PROPERTIES OUTPUT_NAME cariboulite)
 
@@ -103,6 +103,8 @@ SOAPY_SDR_MODULE_UTIL(
         src/soapy_api/CaribouliteStream.cpp
         src/soapy_api/CaribouliteSession.cpp
         src/soapy_api/CaribouliteSensors.cpp
+        src/soapy_api/CaribouliteDual.cpp
+        src/soapy_api/CaribouliteDual.hpp
     LIBRARIES cariboulite iir
     DESTINATION ${SOAPY_DEST}
     PREFIX ""
